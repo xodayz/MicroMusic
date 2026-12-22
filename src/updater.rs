@@ -29,6 +29,9 @@ pub fn installed_exe() -> PathBuf {
 pub fn locate(configured: &str) -> Option<String> {
     let mut candidates = vec![PathBuf::from(configured.trim()), installed_exe()];
     for var in ["ProgramFiles", "LOCALAPPDATA", "USERPROFILE"] {
+        if crate::config::custom_dir().is_some() {
+            break; // perfil de pruebas: solo su propia carpeta
+        }
         if let Some(base) = std::env::var_os(var).map(PathBuf::from) {
             candidates.push(base.join("soloist").join("soloist.exe"));
             candidates.push(base.join("Downloads").join("soloist").join("soloist.exe"));
@@ -37,8 +40,35 @@ pub fn locate(configured: &str) -> Option<String> {
     candidates.into_iter().find(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned())
 }
 
-/// Descarga y verifica la última versión. Devuelve el exe nuevo, aún sin instalar.
+/// Instala el reproductor si no hay ninguno. Lo llama el instalador con `--instalar-reproductor`.
+pub fn ensure_installed() -> Result<()> {
+    let mut config = crate::config::Config::load();
+    let path = match locate(&config.soloist_path) {
+        Some(p) => p,
+        None => install(&download()?)?.to_string_lossy().into_owned(),
+    };
+    if config.soloist_path != path {
+        config.soloist_path = path;
+        config.save();
+    }
+    Ok(())
+}
+
+/// Descarga y verifica la última versión, con un par de reintentos si falla la red.
 pub fn download() -> Result<PathBuf> {
+    let mut result = try_download();
+    for wait in [2, 5] {
+        if result.is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(wait));
+        result = try_download();
+    }
+    result
+}
+
+/// Un intento. Devuelve el exe nuevo, aún sin instalar.
+fn try_download() -> Result<PathBuf> {
     let staging = dir().join("nuevo");
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging)?;

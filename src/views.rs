@@ -102,6 +102,7 @@ enum Action {
     StartSoloist,
     StopSoloist,
     UpdateSoloist,
+    OpenSetup,
     SaveSettings,
     TransferHere,
     Transfer(String, String),
@@ -260,10 +261,10 @@ fn cover(ui: &Ui, rect: Rect, url: Option<&str>, radius: f32, fallback: char) {
 fn icon_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("icons".into()))
 }
-fn bold(text: impl Into<String>, size: f32) -> RichText {
+pub(crate) fn bold(text: impl Into<String>, size: f32) -> RichText {
     RichText::new(text).font(FontId::new(size, FontFamily::Name("bold".into())))
 }
-fn muted(text: impl Into<String>) -> RichText {
+pub(crate) fn muted(text: impl Into<String>) -> RichText {
     RichText::new(text).color(th().muted)
 }
 
@@ -337,7 +338,7 @@ fn icon_popup(ui: &mut Ui, rect: Rect, icon: char, color: Color32, tip: &str, ad
     resp
 }
 
-fn primary_button(ui: &mut Ui, label: &str) -> Response {
+pub(crate) fn primary_button(ui: &mut Ui, label: &str) -> Response {
     ui.add(egui::Button::new(bold(label, 14.0).color(th().on_accent)).fill(th().accent).corner_radius(17).min_size(vec2(0.0, 34.0)))
         .on_hover_cursor(CursorIcon::PointingHand)
 }
@@ -757,6 +758,11 @@ fn track_menu(app: &MicroMusicApp, ui: &mut Ui, t: &Track, editable: bool, actio
 // ───────────────────────────── Entrada principal ─────────────────────────────
 
 pub fn draw(app: &mut MicroMusicApp, ctx: &egui::Context) {
+    if app.setup.is_some() {
+        crate::setup::draw(app, ctx);
+        toast(app, ctx);
+        return;
+    }
     let mut actions = Vec::new();
     shortcuts(app, ctx, &mut actions);
 
@@ -883,6 +889,7 @@ fn apply(app: &mut MicroMusicApp, ctx: &egui::Context, action: Action) {
         Action::StartSoloist => app.start_soloist(),
         Action::StopSoloist => app.stop_soloist(),
         Action::UpdateSoloist => app.update_soloist(),
+        Action::OpenSetup => app.setup = Some(crate::setup::Setup::at(0)),
         Action::SaveSettings => app.save_settings(),
         Action::TransferHere => app.transfer_to_soloist(),
         Action::Transfer(id, name) => app.transfer(id, name),
@@ -997,7 +1004,7 @@ fn new_playlist() -> Action {
 // ───────────────────────────── Paneles ─────────────────────────────
 
 /// El logo dibujado con el pintor: la "M" de barras con su punto.
-fn logo(ui: &Ui, rect: Rect) {
+pub(crate) fn logo(ui: &Ui, rect: Rect) {
     let s = rect.width() / 512.0;
     let p = ui.painter();
     p.rect_filled(rect, 116.0 * s, Color32::from_rgb(0x5a, 0x3e, 0xcc));
@@ -2048,13 +2055,13 @@ fn welcome_view(app: &MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
                 actions.push(Action::Login);
             }
         } else if primary_button(ui, "Empezar").clicked() {
-            actions.push(Action::Nav(View::Settings));
+            actions.push(Action::OpenSetup);
         }
     });
 }
 
 /// Rejilla de paletas: cada tarjeta enseña sus ocho tonos y se aplica al pulsarla.
-fn palette_picker(app: &mut MicroMusicApp, ui: &mut Ui) {
+pub(crate) fn palette_picker(app: &mut MicroMusicApp, ui: &mut Ui) {
     let current = themes::find(&app.config.palette).id;
     let gap = 10.0;
     let width = ui.available_width() - 12.0;
@@ -2199,6 +2206,9 @@ fn settings_view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
 
         ui.add_space(14.0);
         egui::CollapsingHeader::new(bold("Conexión con Spotify", 16.0)).default_open(app.config.client_id.trim().is_empty()).show(ui, |ui| {
+            if ui.button("Abrir la guía paso a paso").clicked() {
+                actions.push(Action::OpenSetup);
+            }
             ui.label(muted(
                 "Se rellena una sola vez y se queda guardado. Los dos códigos salen de tu panel de \
                  desarrollador de Spotify (hace falta Premium).",

@@ -11,6 +11,7 @@ use crate::auth;
 use crate::config::{Config, Tokens};
 use crate::media::{Media, MediaKey};
 use crate::soloist::{self, Entity, Soloist, SoloistCommand, SoloistEvent};
+use crate::setup::Setup;
 use crate::updater;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -337,6 +338,8 @@ pub struct PlayReq {
 const MAX_URIS: usize = 100;
 
 pub struct MicroMusicApp {
+    /// Guía de la primera vez, mientras esté abierta.
+    pub(crate) setup: Option<Setup>,
     pub(crate) ctx: egui::Context,
     pub(crate) config: Config,
     pub(crate) draft: Config,
@@ -427,11 +430,17 @@ fn track_entity(t: &Track) -> Entity {
 
 impl MicroMusicApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let config = Config::load();
+        let mut config = Config::load();
+        // Quien ya lo tenía configurado de antes no necesita la guía.
+        if !config.setup_done && config.setup_step == 0 && !config.client_id.is_empty() && !config.soloist_api_key.is_empty() {
+            config.setup_done = true;
+            config.save();
+        }
         crate::views::apply_theme(&cc.egui_ctx, &config.palette);
         let (tx, rx) = channel();
         let mut app = Self {
             ctx: cc.egui_ctx.clone(),
+            setup: (!config.setup_done).then(|| Setup::at(config.setup_step)),
             draft: config.clone(),
             config,
             api: None,
@@ -509,6 +518,9 @@ impl MicroMusicApp {
         }
         if app.config.autostart_soloist {
             app.start_soloist();
+        }
+        if app.setup.is_some() {
+            crate::setup::ensure_player(&mut app);
         }
         app
     }
@@ -790,7 +802,9 @@ impl MicroMusicApp {
                 self.config.save();
                 self.draft.soloist_path = self.config.soloist_path.clone();
                 self.update_failed_at = None;
-                self.notify("Reproductor actualizado", false);
+                if self.setup.is_none() {
+                    self.notify("Reproductor actualizado", false);
+                }
             }
             Err(e) => {
                 self.update_failed_at = Some(Instant::now());
@@ -1617,13 +1631,18 @@ impl MicroMusicApp {
                     self.session_expired = false;
                     self.api = Some(api);
                     self.user = Some(user);
+                    if self.setup.is_some() {
+                        self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
                     self.home_cache = None;
                     self.load_library();
                     self.load_view();
                 }
                 Msg::LoginFailed(e) => {
                     self.login_pending = false;
-                    self.notify(e, true);
+                    if e != auth::CANCELLED {
+                        self.notify(e, true);
+                    }
                 }
                 Msg::ProfileFailed(e) => {
                     // Sin conexión no se pierde la sesión: `tick` lo reintenta.

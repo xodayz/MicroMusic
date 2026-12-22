@@ -35,10 +35,21 @@ MicroMusic (Rust + egui)
 | `src/media.rs` | Teclas multimedia y panel de Windows. |
 | `src/mdns.rs` | Anuncia el reproductor en la Wi-Fi para emparejarlo. |
 | `src/config.rs` | Guarda ajustes y tokens en `%APPDATA%\MicroMusic`. |
+| `src/setup.rs` | Guía paso a paso de la primera vez. |
+| `instalador/` | Script del instalador de Windows. |
 | `src/themes.rs` | Las 13 paletas de colores y el cálculo de contraste. |
 | `assets/fonts/` | Fuente LT Saeada (licencia libre OFL, incluida en la carpeta). |
 
-## Puesta en marcha
+## Instalar (sin saber programar)
+
+1. Abre `MicroMusic-Instalador.exe`. Si Windows avisa de «Windows protegió su PC», pulsa **Más información → Ejecutar de todas formas** (sale porque el instalador no está firmado).
+2. Al terminar se abre MicroMusic con una guía de 6 pasos que explica todo. Hace falta Spotify Premium.
+
+Para generar el instalador: `powershell -ExecutionPolicy Bypass -File instalador\crear.ps1` (necesita Rust e [Inno Setup 6](https://jrsoftware.org/isinfo.php)). Queda en `target\instalador`.
+
+Para probar con un perfil vacío, abre la app con la variable `MICROMUSIC_DIR` apuntando a otra carpeta.
+
+## Puesta en marcha manual
 
 ### 1. Compilar
 

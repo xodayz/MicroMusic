@@ -7,6 +7,7 @@
 //! - `config`  : ajustes y tokens guardados en disco.
 //! - `auth`    : login OAuth (PKCE) con el navegador.
 //! - `api`     : cliente de la Spotify Web API.
+//! - `setup`   : guía paso a paso de la primera vez.
 //! - `soloist` : arranca y controla Spotify Soloist (el que reproduce el audio).
 //! - `updater` : mantiene Soloist al día (caduca cada 90 días).
 //! - `mdns`    : anuncia Soloist en la red para emparejarlo.
@@ -21,6 +22,7 @@ mod config;
 mod covers;
 mod mdns;
 mod media;
+mod setup;
 mod soloist;
 mod themes;
 mod updater;
@@ -30,8 +32,13 @@ mod views;
 const INSTANCE_PORT: u16 = 48_731;
 
 fn main() -> eframe::Result<()> {
+    // El instalador usa esto para dejar listo el reproductor de Spotify, sin abrir ventana.
+    if std::env::args().any(|a| a == "--instalar-reproductor") {
+        std::process::exit(if updater::ensure_installed().is_ok() { 0 } else { 1 });
+    }
     // Dos MicroMusic a la vez se pelearían por el mismo reproductor.
     let instance = match std::net::TcpListener::bind(("127.0.0.1", INSTANCE_PORT)) {
+        _ if config::custom_dir().is_some() => None,
         Ok(l) => Some(l),
         // Ya hay uno abierto: le pedimos que se muestre y salimos.
         Err(_) if std::net::TcpStream::connect(("127.0.0.1", INSTANCE_PORT)).is_ok() => return Ok(()),

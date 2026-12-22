@@ -21,6 +21,10 @@ pub struct Config {
     pub auto_update_soloist: bool,
     /// Normalización de volumen: "auto" | "off" | "quiet" | "normal" | "loud" (Soloist ≥ 2.1).
     pub normalization: String,
+    /// La guía de la primera vez ya se terminó (o se saltó).
+    pub setup_done: bool,
+    /// Paso por el que iba, por si se cierra la app a medias.
+    pub setup_step: usize,
     /// Id de la paleta de colores (ver `themes.rs`).
     pub palette: String,
     pub recent_searches: Vec<String>,
@@ -36,6 +40,8 @@ impl Default for Config {
             autostart_soloist: true,
             auto_update_soloist: true,
             normalization: "auto".to_owned(),
+            setup_done: false,
+            setup_step: 0,
             palette: "micromusic".to_owned(),
             recent_searches: Vec::new(),
         }
@@ -57,9 +63,13 @@ pub struct Tokens {
     pub scope: String,
 }
 
+/// Carpeta de datos alternativa (variable `MICROMUSIC_DIR`), para probar sin tocar la normal.
+pub fn custom_dir() -> Option<PathBuf> {
+    std::env::var_os("MICROMUSIC_DIR").filter(|d| !d.is_empty()).map(PathBuf::from)
+}
+
 pub fn app_dir() -> PathBuf {
-    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-    let dir = base.join("MicroMusic");
+    let dir = custom_dir().unwrap_or_else(|| dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("MicroMusic"));
     let _ = std::fs::create_dir_all(&dir);
     dir
 }

@@ -16,7 +16,16 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+/// Pide dejar de esperar al navegador.
+static CANCEL: AtomicBool = AtomicBool::new(false);
+pub const CANCELLED: &str = "Inicio de sesión cancelado";
+
+pub fn cancel_login() {
+    CANCEL.store(true, Ordering::Relaxed);
+}
 
 pub const REDIRECT_PORT: u16 = 8898;
 pub const REDIRECT_URI: &str = "http://127.0.0.1:8898/callback";
@@ -64,6 +73,7 @@ fn random_string(len: usize) -> String {
 /// Ejecuta el login completo (bloquea hasta que el usuario acepta en el navegador
 /// o pasan 5 minutos). Llamar desde un hilo secundario.
 pub fn login(client_id: &str) -> Result<Tokens> {
+    CANCEL.store(false, Ordering::Relaxed);
     let verifier = random_string(64);
     let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(Sha256::digest(verifier.as_bytes()));
@@ -149,6 +159,9 @@ pub fn refresh(agent: &ureq::Agent, client_id: &str, old: &Tokens) -> Result<Tok
 fn wait_for_code(listener: &TcpListener, expected_state: &str) -> Result<String> {
     let deadline = Instant::now() + Duration::from_secs(300);
     loop {
+        if CANCEL.load(Ordering::Relaxed) {
+            bail!(CANCELLED);
+        }
         if Instant::now() > deadline {
             bail!("Tiempo de espera agotado para el login (5 min)");
         }
