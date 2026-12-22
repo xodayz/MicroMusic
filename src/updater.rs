@@ -106,7 +106,8 @@ pub fn install(new_exe: &Path) -> Result<PathBuf> {
     Ok(target)
 }
 
-fn system32(exe: &str) -> PathBuf {
+/// Ruta completa de una herramienta de Windows, para no ejecutar otra con el mismo nombre.
+pub fn system32(exe: &str) -> PathBuf {
     PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())).join("System32").join(exe)
 }
 

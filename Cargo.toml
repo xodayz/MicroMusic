@@ -1,6 +1,6 @@
 ﻿[package]
 name = "micromusic"
-version = "0.3.0"
+version = "0.3.1"
 build = "build.rs"
 edition = "2021"
 description = "Reproductor ligero de Spotify escrito en Rust (egui + Web API + Spotify Soloist)"

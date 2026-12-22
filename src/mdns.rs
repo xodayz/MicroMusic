@@ -125,7 +125,7 @@ fn local_ipv4() -> Option<Ipv4Addr> {
 
 /// Puerto TCP en escucha del proceso `pid` (que no sea el WebSocket ni sea solo local).
 fn find_listen_port(pid: u32, ws_port: u16) -> Option<u16> {
-    let mut cmd = std::process::Command::new("netstat");
+    let mut cmd = std::process::Command::new(crate::updater::system32("netstat.exe"));
     cmd.args(["-ano", "-p", "TCP"]);
     #[cfg(windows)]
     {

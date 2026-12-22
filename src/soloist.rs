@@ -268,7 +268,7 @@ fn kill_leftover(data: &std::path::Path) {
     else {
         return;
     };
-    let mut cmd = Command::new("taskkill");
+    let mut cmd = Command::new(crate::updater::system32("taskkill.exe"));
     cmd.args(["/F", "/FI", &format!("PID eq {pid}"), "/FI", "IMAGENAME eq soloist.exe"])
         .stdout(Stdio::null())
         .stderr(Stdio::null());

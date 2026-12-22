@@ -16,11 +16,24 @@ try {
         if ((Test-Path $exe) -and -not (Test-Path $viejo)) { Move-Item $exe $viejo }
     }
     $ErrorActionPreference = 'Continue'
+    # Sin esto, el .exe llevaría dentro las rutas de este PC (con el nombre de usuario).
+    # La variable sustituye a .cargo\config.toml, por eso se repite crt-static.
+    $env:CARGO_ENCODED_RUSTFLAGS = @(
+        '-C', 'target-feature=+crt-static',
+        "--remap-path-prefix=$env:USERPROFILE\.cargo=cargo",
+        "--remap-path-prefix=$env:USERPROFILE\.rustup=rustup",
+        "--remap-path-prefix=$raiz=micromusic"
+    ) -join [char]0x1f
     & $cargo build --release
     if ($LASTEXITCODE) { throw 'Falló la compilación' }
+    $texto = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes("$raiz\target\release\micromusic.exe"))
+    if ($texto -match "(?i)[\\/]Users[\\/]$([regex]::Escape($env:USERNAME))\b") { throw 'El .exe contiene rutas con tu nombre de usuario' }
     $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
     & $iscc /Qp "/DVersion=$version" instalador\MicroMusic.iss
     if ($LASTEXITCODE) { throw 'Falló Inno Setup' }
     Get-Item target\instalador\MicroMusic-Instalador.exe | Select-Object FullName, @{ n = 'MB'; e = { [math]::Round($_.Length / 1MB, 1) } }
 }
-finally { Pop-Location }
+finally {
+    Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
+    Pop-Location
+}
