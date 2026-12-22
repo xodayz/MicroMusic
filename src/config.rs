@@ -1,0 +1,114 @@
+//! Configuración persistente (en `%APPDATA%\MicroMusic` en Windows).
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// Ajustes que el usuario rellena en la pantalla "Ajustes".
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct Config {
+    /// Client ID de tu app en developer.spotify.com/dashboard.
+    pub client_id: String,
+    /// Ruta a soloist.exe (vacío = no usar Soloist, solo modo mando a distancia).
+    pub soloist_path: String,
+    /// API key de Spotify Soloist (se guarda en texto plano en tu carpeta de usuario).
+    pub soloist_api_key: String,
+    /// Nombre con el que aparece el dispositivo en Spotify Connect.
+    pub device_name: String,
+    /// Arrancar Soloist automáticamente al abrir la app.
+    pub autostart_soloist: bool,
+    /// Descargar la versión nueva de Soloist cuando la actual está a punto de caducar.
+    pub auto_update_soloist: bool,
+    /// Normalización de volumen: "auto" | "off" | "quiet" | "normal" | "loud" (Soloist ≥ 2.1).
+    pub normalization: String,
+    /// Id de la paleta de colores (ver `themes.rs`).
+    pub palette: String,
+    pub recent_searches: Vec<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            client_id: String::new(),
+            soloist_path: String::new(),
+            soloist_api_key: String::new(),
+            device_name: "MicroMusic".to_owned(),
+            autostart_soloist: true,
+            auto_update_soloist: true,
+            normalization: "auto".to_owned(),
+            palette: "micromusic".to_owned(),
+            recent_searches: Vec::new(),
+        }
+    }
+}
+
+/// Tokens OAuth guardados entre sesiones.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Tokens {
+    pub access_token: String,
+    pub refresh_token: String,
+    /// Segundos desde UNIX epoch en los que caduca `access_token`.
+    pub expires_at: u64,
+    /// Cuándo aceptó el usuario el permiso. El refresh token dura 6 meses desde entonces.
+    #[serde(default)]
+    pub authorized_at: u64,
+    /// Permisos concedidos (separados por espacios).
+    #[serde(default)]
+    pub scope: String,
+}
+
+pub fn app_dir() -> PathBuf {
+    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    let dir = base.join("MicroMusic");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn load_json<T: for<'de> Deserialize<'de> + Default>(name: &str) -> T {
+    std::fs::read_to_string(app_dir().join(name))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_json<T: Serialize>(name: &str, value: &T) {
+    if let Ok(s) = serde_json::to_string_pretty(value) {
+        let _ = std::fs::write(app_dir().join(name), s);
+    }
+}
+
+impl Config {
+    pub fn load() -> Self {
+        load_json("config.json")
+    }
+    pub fn save(&self) {
+        save_json("config.json", self);
+    }
+}
+
+impl Tokens {
+    pub fn load() -> Option<Self> {
+        let t: Tokens = load_json("tokens.json");
+        (!t.refresh_token.is_empty()).then_some(t)
+    }
+    pub fn save(&self) {
+        save_json("tokens.json", self);
+    }
+    pub fn delete() {
+        let _ = std::fs::remove_file(app_dir().join("tokens.json"));
+    }
+}
+
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}

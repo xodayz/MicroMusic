@@ -1,0 +1,710 @@
+//! Cliente mínimo de la Spotify Web API (https://api.spotify.com/v1).
+//!
+//! Todas las funciones son bloqueantes: la interfaz las llama desde hilos
+//! secundarios (ver `Backend` en app.rs) para no congelar la ventana.
+//!
+//! Los modelos usan `#[serde(default)]` en casi todo porque, desde 2026, Spotify
+//! ha quitado o renombrado campos y no queremos que eso rompa la app.
+
+use crate::auth;
+use crate::config::{now_secs, Tokens};
+use anyhow::{anyhow, Result};
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde_json::Value;
+use std::sync::Mutex;
+use std::time::Duration;
+
+const BASE: &str = "https://api.spotify.com/v1";
+
+// ───────────────────────────── Modelos ─────────────────────────────
+
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Image {
+    pub url: String,
+    pub width: Option<u32>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct ArtistRef {
+    pub name: String,
+    pub uri: String,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Artist {
+    pub id: String,
+    pub name: String,
+    pub uri: String,
+    pub images: Option<Vec<Image>>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct AlbumRef {
+    pub id: Option<String>,
+    pub name: String,
+    pub uri: String,
+    pub images: Option<Vec<Image>>,
+    pub artists: Vec<ArtistRef>,
+    pub release_date: Option<String>,
+    pub album_type: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Track {
+    pub id: Option<String>,
+    pub name: String,
+    pub uri: String,
+    pub duration_ms: u64,
+    pub artists: Vec<ArtistRef>,
+    pub album: Option<AlbumRef>,
+    pub explicit: bool,
+    pub is_local: bool,
+    // Solo en episodios de podcast:
+    pub images: Option<Vec<Image>>,
+    pub show: Option<Show>,
+    pub description: Option<String>,
+    pub release_date: Option<String>,
+    pub resume_point: Option<ResumePoint>,
+}
+
+impl Track {
+    pub fn is_episode(&self) -> bool {
+        self.uri.starts_with("spotify:episode:")
+    }
+    pub fn cover(&self, min: u32) -> Option<String> {
+        pick_image(&self.images, min).or_else(|| self.album.as_ref().and_then(|a| pick_image(&a.images, min)))
+    }
+    /// En un episodio, el podcast hace de "artista".
+    fn with_show(mut self, show: Option<&Show>) -> Self {
+        if let Some(s) = show.cloned().or(self.show.take()) {
+            self.artists = vec![ArtistRef { name: s.name, uri: s.uri }];
+            if self.images.as_ref().is_none_or(|i| i.is_empty()) {
+                self.images = s.images;
+            }
+        }
+        self
+    }
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct ResumePoint {
+    pub fully_played: bool,
+    pub resume_position_ms: u64,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Show {
+    pub id: String,
+    pub name: String,
+    pub uri: String,
+    pub images: Option<Vec<Image>>,
+    pub publisher: Option<String>,
+    pub description: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct Paging<T> {
+    #[serde(default = "Vec::new")]
+    pub items: Vec<T>,
+    #[serde(default)]
+    pub total: Option<u32>,
+    #[serde(default)]
+    pub next: Option<String>,
+}
+
+impl<T> Default for Paging<T> {
+    fn default() -> Self {
+        Self { items: Vec::new(), total: None, next: None }
+    }
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Owner {
+    pub id: String,
+    pub display_name: Option<String>,
+}
+
+/// Total de canciones de una playlist (el campo se llama `items` desde 2026, antes `tracks`).
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct CountRef {
+    pub total: Option<u32>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Playlist {
+    pub id: String,
+    pub name: String,
+    pub uri: String,
+    pub description: Option<String>,
+    pub images: Option<Vec<Image>>,
+    pub owner: Owner,
+    pub collaborative: bool,
+    pub public: Option<bool>,
+    pub items: Option<CountRef>,
+    pub tracks: Option<CountRef>,
+}
+
+impl Playlist {
+    pub fn total(&self) -> Option<u32> {
+        self.items
+            .as_ref()
+            .and_then(|c| c.total)
+            .or_else(|| self.tracks.as_ref().and_then(|c| c.total))
+    }
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct User {
+    pub id: String,
+    pub display_name: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Device {
+    pub id: Option<String>,
+    pub name: String,
+    pub is_active: bool,
+    pub volume_percent: Option<u8>,
+    #[serde(rename = "type")]
+    pub kind: String,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct PlaybackState {
+    pub device: Option<Device>,
+    pub shuffle_state: bool,
+    pub repeat_state: String,
+    pub progress_ms: Option<u64>,
+    pub is_playing: bool,
+    pub item: Option<Track>,
+    pub context: Option<ContextRef>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct ContextRef {
+    pub uri: String,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct SearchResults {
+    pub tracks: Option<Paging<Track>>,
+    pub albums: Option<Paging<Option<AlbumRef>>>,
+    pub artists: Option<Paging<Option<Artist>>>,
+    pub playlists: Option<Paging<Option<Playlist>>>,
+    pub shows: Option<Paging<Option<Show>>>,
+    pub episodes: Option<Paging<Option<Track>>>,
+}
+
+/// Elige la imagen más pequeña que tenga al menos `min` píxeles de ancho.
+pub fn pick_image(images: &Option<Vec<Image>>, min: u32) -> Option<String> {
+    let images = images.as_ref()?;
+    let mut sorted: Vec<&Image> = images.iter().collect();
+    sorted.sort_by_key(|i| i.width.unwrap_or(0));
+    sorted
+        .iter()
+        .find(|i| i.width.unwrap_or(u32::MAX) >= min)
+        .or(sorted.last())
+        .map(|i| i.url.clone())
+}
+
+pub fn artist_names(artists: &[ArtistRef]) -> String {
+    artists
+        .iter()
+        .map(|a| a.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+// ───────────────────────────── Cliente ─────────────────────────────
+
+pub struct Api {
+    agent: ureq::Agent,
+    client_id: String,
+    tokens: Mutex<Tokens>,
+}
+
+enum Method {
+    Get,
+    Put,
+    Post,
+    Delete,
+}
+
+impl Api {
+    pub fn new(client_id: String, tokens: Tokens) -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(20))
+            .user_agent("MicroMusic/0.2")
+            .build();
+        Self { agent, client_id, tokens: Mutex::new(tokens) }
+    }
+
+    pub fn renewal_reason(&self) -> Option<String> {
+        self.tokens.lock().ok().and_then(|t| auth::renewal_reason(&t))
+    }
+
+    /// Devuelve un access token válido, renovándolo si ha caducado.
+    fn token(&self, force_refresh: bool) -> Result<String> {
+        let mut t = self.tokens.lock().map_err(|_| anyhow!("lock"))?;
+        if force_refresh || now_secs() >= t.expires_at {
+            *t = auth::refresh(&self.agent, &self.client_id, &t)?;
+        }
+        Ok(t.access_token.clone())
+    }
+
+    fn request(
+        &self,
+        method: &Method,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> Result<Option<ureq::Response>> {
+        let url = if path.starts_with("http") { path.to_owned() } else { format!("{BASE}{path}") };
+        let mut retried = false;
+        let mut waited = false;
+        loop {
+            let token = self.token(retried)?;
+            let verb = match method {
+                Method::Get => "GET",
+                Method::Put => "PUT",
+                Method::Post => "POST",
+                Method::Delete => "DELETE",
+            };
+            let mut req = self
+                .agent
+                .request(verb, &url)
+                .set("Authorization", &format!("Bearer {token}"));
+            for (k, v) in query {
+                req = req.query(k, v);
+            }
+            let result = match body {
+                Some(b) => req.send_json(b.clone()),
+                None if matches!(method, Method::Get) => req.call(),
+                // PUT/POST sin cuerpo: send_bytes envía "Content-Length: 0", que Spotify exige.
+                None => req.send_bytes(&[]),
+            };
+            match result {
+                Ok(resp) if resp.status() == 204 => return Ok(None),
+                Ok(resp) => return Ok(Some(resp)),
+                Err(ureq::Error::Status(401, _)) if !retried => {
+                    retried = true;
+                    continue;
+                }
+                Err(ureq::Error::Status(429, resp)) => {
+                    let wait = resp.header("Retry-After").unwrap_or("?").to_owned();
+                    // Límite breve: esperamos una vez y repetimos sin molestar.
+                    if let (false, Ok(s @ 0..=5)) = (waited, wait.parse::<u64>()) {
+                        waited = true;
+                        std::thread::sleep(Duration::from_secs(s + 1));
+                        continue;
+                    }
+                    return Err(anyhow!("Spotify limitó las peticiones; reintenta en {wait} s"));
+                }
+                Err(ureq::Error::Status(code, resp)) => {
+                    let body = resp.into_string().unwrap_or_default();
+                    let msg = serde_json::from_str::<Value>(&body)
+                        .ok()
+                        .and_then(|v| v["error"]["message"].as_str().map(str::to_owned))
+                        .unwrap_or(body);
+                    return Err(anyhow!("HTTP {code}: {msg}"));
+                }
+                Err(e) => return Err(anyhow!("Error de red: {e}")),
+            }
+        }
+    }
+
+    fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T> {
+        let resp = self
+            .request(&Method::Get, path, query, None)?
+            .ok_or_else(|| anyhow!("Respuesta vacía"))?;
+        Ok(resp.into_json()?)
+    }
+
+    fn send(&self, method: Method, path: &str, query: &[(&str, &str)], body: Option<Value>) -> Result<()> {
+        self.request(&method, path, query, body.as_ref())?;
+        Ok(())
+    }
+
+    /// Recorre un endpoint paginado entregando cada página a `f`; para si `f` devuelve `false`.
+    fn pages<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        f: &mut dyn FnMut(Vec<T>, Option<u32>) -> bool,
+    ) -> Result<()> {
+        let mut page: Paging<T> = self.get(path, query)?;
+        loop {
+            let next = page.next.take();
+            if !f(std::mem::take(&mut page.items), page.total) {
+                return Ok(());
+            }
+            match next {
+                Some(url) => page = self.get(&url, &[])?,
+                None => return Ok(()),
+            }
+        }
+    }
+
+    /// Todas las páginas juntas (hasta `max` elementos).
+    fn get_all<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)], max: usize) -> Result<Vec<T>> {
+        let mut out = Vec::new();
+        self.pages(path, query, &mut |mut items, _| {
+            out.append(&mut items);
+            out.len() < max
+        })?;
+        Ok(out)
+    }
+
+    // ── Usuario y biblioteca ──
+
+    pub fn me(&self) -> Result<User> {
+        self.get("/me", &[])
+    }
+
+    pub fn my_playlists(&self) -> Result<Vec<Playlist>> {
+        self.get_all("/me/playlists", &[("limit", "50")], 1000)
+    }
+
+    pub fn liked_tracks(&self, f: &mut dyn FnMut(Vec<Track>, Option<u32>) -> bool) -> Result<()> {
+        #[derive(Deserialize)]
+        struct Saved {
+            track: Track,
+        }
+        self.pages::<Saved>("/me/tracks", &[("limit", "50")], &mut |items, total| {
+            f(items.into_iter().map(|s| s.track).collect(), total)
+        })
+    }
+
+    pub fn followed_artists(&self) -> Result<Vec<Artist>> {
+        #[derive(Deserialize)]
+        struct Wrap {
+            artists: Paging<Artist>,
+        }
+        let mut page: Wrap = self.get("/me/following", &[("type", "artist"), ("limit", "50")])?;
+        let mut out = std::mem::take(&mut page.artists.items);
+        while let Some(next) = page.artists.next.take() {
+            page = self.get(&next, &[])?;
+            out.append(&mut page.artists.items);
+        }
+        Ok(out)
+    }
+
+    pub fn saved_shows(&self) -> Result<Vec<Show>> {
+        #[derive(Deserialize)]
+        struct Saved {
+            show: Show,
+        }
+        let items: Vec<Saved> = self.get_all("/me/shows", &[("limit", "50")], 500)?;
+        Ok(items.into_iter().map(|s| s.show).collect())
+    }
+
+    pub fn saved_episodes(&self) -> Result<Vec<Track>> {
+        #[derive(Deserialize)]
+        struct Saved {
+            episode: Track,
+        }
+        let items: Vec<Saved> = self.get_all("/me/episodes", &[("limit", "50")], 500)?;
+        Ok(items.into_iter().map(|s| s.episode.with_show(None)).collect())
+    }
+
+    /// `range` = "short_term" (4 semanas) | "medium_term" (6 meses) | "long_term" (1 año)
+    pub fn top_tracks(&self, range: &str) -> Result<Vec<Track>> {
+        Ok(self.get::<Paging<Track>>("/me/top/tracks", &[("time_range", range), ("limit", "50")])?.items)
+    }
+    pub fn top_artists(&self, range: &str) -> Result<Vec<Artist>> {
+        Ok(self.get::<Paging<Artist>>("/me/top/artists", &[("time_range", range), ("limit", "50")])?.items)
+    }
+
+    pub fn saved_albums(&self) -> Result<Vec<AlbumRef>> {
+        #[derive(Deserialize)]
+        struct Saved {
+            album: AlbumRef,
+        }
+        let items: Vec<Saved> = self.get_all("/me/albums", &[("limit", "50")], 500)?;
+        Ok(items.into_iter().map(|s| s.album).collect())
+    }
+
+    pub fn recently_played(&self) -> Result<Vec<Track>> {
+        #[derive(Deserialize)]
+        struct Played {
+            track: Track,
+        }
+        let page: Paging<Played> = self.get("/me/player/recently-played", &[("limit", "50")])?;
+        // Quitamos duplicados manteniendo el orden.
+        let mut seen = std::collections::HashSet::new();
+        Ok(page
+            .items
+            .into_iter()
+            .map(|p| p.track)
+            .filter(|t| seen.insert(t.uri.clone()))
+            .collect())
+    }
+
+    /// ¿Están en la biblioteca? Máximo 40 URIs por llamada.
+    pub fn are_saved(&self, uris: &[String]) -> Result<Vec<bool>> {
+        self.get("/me/library/contains", &[("uris", &uris.join(","))])
+    }
+
+    pub fn set_saved(&self, uri: &str, saved: bool) -> Result<()> {
+        let method = if saved { Method::Put } else { Method::Delete };
+        self.send(method, "/me/library", &[("uris", uri)], None)
+    }
+
+    // ── Catálogo ──
+
+    pub fn playlist(&self, id: &str) -> Result<Playlist> {
+        let fields = "id,name,uri,description,images,owner,collaborative,public";
+        self.get(&format!("/playlists/{id}"), &[("fields", fields)])
+    }
+
+    /// Canciones de una playlist, página a página. Desde 2026 solo funciona con playlists
+    /// propias o colaborativas; para el resto devuelve `false`.
+    pub fn playlist_tracks(&self, id: &str, f: &mut dyn FnMut(Vec<Track>, Option<u32>) -> bool) -> Result<bool> {
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        struct Entry {
+            item: Option<Track>,
+            track: Option<Track>,
+        }
+        let r = self.pages::<Entry>(
+            &format!("/playlists/{id}/items"),
+            &[("limit", "50"), ("additional_types", "track,episode")],
+            &mut |entries, total| {
+                let tracks = entries
+                    .into_iter()
+                    .filter_map(|e| e.item.or(e.track))
+                    .filter(|t| !t.uri.is_empty())
+                    .map(|t| if t.is_episode() { t.with_show(None) } else { t })
+                    .collect();
+                f(tracks, total)
+            },
+        );
+        match r {
+            Ok(()) => Ok(true),
+            Err(e) if e.to_string().contains("HTTP 403") || e.to_string().contains("HTTP 404") => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn create_playlist(&self, name: &str, description: &str, public: bool) -> Result<Playlist> {
+        let body = serde_json::json!({ "name": name, "description": description, "public": public });
+        let resp = self
+            .request(&Method::Post, "/me/playlists", &[], Some(&body))?
+            .ok_or_else(|| anyhow!("Respuesta vacía"))?;
+        Ok(resp.into_json()?)
+    }
+
+    pub fn edit_playlist(&self, id: &str, name: &str, description: &str, public: bool) -> Result<()> {
+        let mut body = serde_json::json!({ "name": name, "public": public });
+        // Spotify rechaza una descripción vacía.
+        if !description.is_empty() {
+            body["description"] = Value::from(description);
+        }
+        self.send(Method::Put, &format!("/playlists/{id}"), &[], Some(body))
+    }
+
+    pub fn add_to_playlist(&self, id: &str, uris: &[String]) -> Result<()> {
+        for chunk in uris.chunks(100) {
+            self.send(Method::Post, &format!("/playlists/{id}/items"), &[], Some(serde_json::json!({ "uris": chunk })))?;
+        }
+        Ok(())
+    }
+
+    pub fn remove_from_playlist(&self, id: &str, uri: &str) -> Result<()> {
+        let body = serde_json::json!({ "items": [{ "uri": uri }] });
+        self.send(Method::Delete, &format!("/playlists/{id}/items"), &[], Some(body))
+    }
+
+    /// Mueve la canción `from` para que quede justo antes de la que ahora está en `before`.
+    pub fn move_in_playlist(&self, id: &str, from: usize, before: usize) -> Result<()> {
+        let body = serde_json::json!({ "range_start": from, "insert_before": before });
+        self.send(Method::Put, &format!("/playlists/{id}/items"), &[], Some(body))
+    }
+
+    pub fn show(&self, id: &str) -> Result<Show> {
+        self.get(&format!("/shows/{id}"), &[])
+    }
+
+    pub fn show_episodes(&self, show: &Show, f: &mut dyn FnMut(Vec<Track>, Option<u32>) -> bool) -> Result<()> {
+        self.pages::<Option<Track>>(&format!("/shows/{}/episodes", show.id), &[("limit", "50")], &mut |items, total| {
+            f(items.into_iter().flatten().map(|t| t.with_show(Some(show))).collect(), total)
+        })
+    }
+
+    pub fn album(&self, id: &str) -> Result<(AlbumRef, Vec<Track>)> {
+        #[derive(Deserialize)]
+        struct Full {
+            #[serde(flatten)]
+            album: AlbumRef,
+            #[serde(default)]
+            tracks: Paging<Track>,
+        }
+        let mut full: Full = self.get(&format!("/albums/{id}"), &[])?;
+        let mut tracks = std::mem::take(&mut full.tracks.items);
+        let mut next = full.tracks.next.take();
+        while let Some(url) = next {
+            let mut page: Paging<Track> = self.get(&url, &[])?;
+            tracks.append(&mut page.items);
+            next = page.next;
+        }
+        Ok((full.album, tracks))
+    }
+
+    pub fn artist(&self, id: &str) -> Result<Artist> {
+        self.get(&format!("/artists/{id}"), &[])
+    }
+
+    pub fn artist_albums(&self, id: &str) -> Result<Vec<AlbumRef>> {
+        self.get_all(
+            &format!("/artists/{id}/albums"),
+            &[("include_groups", "album,single,compilation"), ("limit", "10")],
+            150,
+        )
+    }
+
+    /// Canciones destacadas de un artista. Spotify retiró "top tracks" en 2026; la búsqueda
+    /// por artista ordena por relevancia y da un resultado muy parecido.
+    pub fn artist_popular(&self, artist: &Artist) -> Result<Vec<Track>> {
+        let q = format!("artist:\"{}\"", artist.name);
+        let r: SearchResults = self.get("/search", &[("q", &q), ("type", "track"), ("limit", "10")])?;
+        Ok(r.tracks
+            .map(|p| p.items)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| t.artists.iter().any(|a| a.uri == artist.uri))
+            .collect())
+    }
+
+    /// `types` separados por comas. Spotify devuelve como mucho 10 por tipo y página.
+    pub fn search(&self, q: &str, types: &str, offset: usize) -> Result<SearchResults> {
+        let mut r: SearchResults =
+            self.get("/search", &[("q", q), ("type", types), ("limit", "10"), ("offset", &offset.to_string())])?;
+        if let Some(e) = &mut r.episodes {
+            for t in e.items.iter_mut().flatten() {
+                *t = std::mem::take(t).with_show(None);
+            }
+        }
+        Ok(r)
+    }
+
+    // ── Reproducción (Spotify Connect) ──
+
+    pub fn devices(&self) -> Result<Vec<Device>> {
+        #[derive(Deserialize)]
+        struct Devices {
+            devices: Vec<Device>,
+        }
+        Ok(self.get::<Devices>("/me/player/devices", &[])?.devices)
+    }
+
+    pub fn find_device(&self, name: &str) -> Result<Option<String>> {
+        Ok(self
+            .devices()?
+            .into_iter()
+            .find(|d| d.name.eq_ignore_ascii_case(name))
+            .and_then(|d| d.id))
+    }
+
+    pub fn playback(&self) -> Result<Option<PlaybackState>> {
+        match self.request(&Method::Get, "/me/player", &[("additional_types", "track,episode")], None)? {
+            Some(resp) => {
+                let mut s: PlaybackState = resp.into_json()?;
+                s.item = s.item.map(|t| if t.is_episode() { t.with_show(None) } else { t });
+                Ok(Some(s))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn play_queue(&self) -> Result<Vec<Track>> {
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        struct Q {
+            queue: Vec<Track>,
+        }
+        let q: Q = self.get("/me/player/queue", &[])?;
+        Ok(q.queue.into_iter().map(|t| if t.is_episode() { t.with_show(None) } else { t }).collect())
+    }
+
+    /// Inicia reproducción. `context_uri` = álbum/playlist; `uris` = lista suelta de
+    /// canciones; `offset_uri` = canción por la que empezar.
+    pub fn play(
+        &self,
+        device_id: Option<&str>,
+        context_uri: Option<&str>,
+        uris: Option<&[String]>,
+        offset_uri: Option<&str>,
+        position_ms: u64,
+    ) -> Result<()> {
+        let mut body = serde_json::Map::new();
+        if let Some(c) = context_uri {
+            body.insert("context_uri".into(), Value::from(c));
+        }
+        if let Some(u) = uris {
+            body.insert("uris".into(), Value::from(u.to_vec()));
+        }
+        if let Some(o) = offset_uri {
+            body.insert("offset".into(), serde_json::json!({ "uri": o }));
+        }
+        if position_ms > 0 {
+            body.insert("position_ms".into(), Value::from(position_ms));
+        }
+        let q: Vec<(&str, &str)> = device_id.map(|d| vec![("device_id", d)]).unwrap_or_default();
+        self.send(Method::Put, "/me/player/play", &q, Some(Value::Object(body)))
+    }
+
+    pub fn shuffle_on(&self, device_id: Option<&str>, on: bool) -> Result<()> {
+        let mut q = vec![("state", if on { "true" } else { "false" })];
+        q.extend(device_id.map(|d| ("device_id", d)));
+        self.send(Method::Put, "/me/player/shuffle", &q, None)
+    }
+
+    pub fn resume(&self) -> Result<()> {
+        self.send(Method::Put, "/me/player/play", &[], None)
+    }
+    pub fn pause(&self) -> Result<()> {
+        self.send(Method::Put, "/me/player/pause", &[], None)
+    }
+    pub fn next(&self) -> Result<()> {
+        self.send(Method::Post, "/me/player/next", &[], None)
+    }
+    pub fn previous(&self) -> Result<()> {
+        self.send(Method::Post, "/me/player/previous", &[], None)
+    }
+    pub fn seek(&self, ms: u64) -> Result<()> {
+        self.send(Method::Put, "/me/player/seek", &[("position_ms", &ms.to_string())], None)
+    }
+    pub fn volume(&self, pct: u8) -> Result<()> {
+        self.send(Method::Put, "/me/player/volume", &[("volume_percent", &pct.to_string())], None)
+    }
+    pub fn shuffle(&self, on: bool) -> Result<()> {
+        self.shuffle_on(None, on)
+    }
+    /// `state` = "off" | "context" | "track"
+    pub fn repeat(&self, state: &str) -> Result<()> {
+        self.send(Method::Put, "/me/player/repeat", &[("state", state)], None)
+    }
+    pub fn queue(&self, uri: &str) -> Result<()> {
+        self.send(Method::Post, "/me/player/queue", &[("uri", uri)], None)
+    }
+    pub fn transfer(&self, device_id: &str, play: bool) -> Result<()> {
+        let body = serde_json::json!({ "device_ids": [device_id], "play": play });
+        self.send(Method::Put, "/me/player", &[], Some(body))
+    }
+}

@@ -1,0 +1,1999 @@
+//! Estado de la aplicación y lógica (sin dibujo; el dibujo está en `views.rs`).
+//!
+//! Modelo de hilos:
+//! - El hilo principal dibuja la interfaz con egui (solo repinta cuando algo cambia).
+//! - Cada petición a la Web API se ejecuta en un hilo corto (`spawn`) que manda `Msg` por
+//!   un canal; la interfaz los procesa al principio de cada frame.
+//! - Soloist tiene su propio hilo WebSocket que envía `SoloistEvent` por otro canal.
+
+use crate::api::{self, AlbumRef, Api, Artist, Device, Playlist, SearchResults, Show, Track, User};
+use crate::auth;
+use crate::config::{Config, Tokens};
+use crate::media::{Media, MediaKey};
+use crate::soloist::{self, Entity, Soloist, SoloistCommand, SoloistEvent};
+use crate::updater;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+// ───────────────────────────── Tipos ─────────────────────────────
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum View {
+    Home,
+    Search,
+    Liked,
+    Top,
+    Episodes,
+    Library,
+    Playlist(String),
+    Album(String),
+    Artist(String),
+    Show(String),
+    Settings,
+}
+
+impl View {
+    /// Pantalla que corresponde a una URI de Spotify ("spotify:album:…").
+    pub fn from_uri(uri: &str) -> Option<Self> {
+        let mut p = uri.split(':').skip(1);
+        let (kind, id) = (p.next()?, p.next()?.to_owned());
+        Some(match kind {
+            "album" => Self::Album(id),
+            "artist" => Self::Artist(id),
+            "playlist" => Self::Playlist(id),
+            "show" => Self::Show(id),
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum ListKind {
+    #[default]
+    Other,
+    Playlist {
+        id: String,
+        editable: bool,
+        owned: bool,
+        public: bool,
+        description: String,
+    },
+    Album,
+    Show,
+}
+
+/// Una lista de canciones lista para mostrar (playlist, álbum, favoritos…).
+#[derive(Clone, Debug, Default)]
+pub struct TrackList {
+    pub kind: ListKind,
+    pub title: String,
+    pub subtitle: String,
+    pub description: String,
+    pub image: Option<String>,
+    /// URI del contexto (álbum/playlist/podcast) para reproducir "en contexto".
+    pub context_uri: Option<String>,
+    pub tracks: Vec<Track>,
+    pub total: Option<u32>,
+    /// Aviso a mostrar (p. ej. playlist ajena sin canciones visibles).
+    pub note: Option<String>,
+    pub show_album: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum Content {
+    None,
+    Tracks(TrackList),
+    Artist { artist: Artist, popular: Vec<Track>, albums: Vec<AlbumRef> },
+    Home { recent: Vec<Track>, top_tracks: Vec<Track>, top_artists: Vec<Artist> },
+    Failed(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Sort {
+    Default,
+    Title,
+    Artist,
+    Album,
+    Duration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LibFilter {
+    All,
+    Playlists,
+    Albums,
+    Artists,
+    Shows,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SearchTab {
+    All,
+    Tracks,
+    Artists,
+    Albums,
+    Playlists,
+    Shows,
+    Episodes,
+}
+
+impl SearchTab {
+    fn types(self) -> &'static str {
+        match self {
+            Self::All => "track,album,artist,playlist,show,episode",
+            Self::Tracks => "track",
+            Self::Artists => "artist",
+            Self::Albums => "album",
+            Self::Playlists => "playlist",
+            Self::Shows => "show",
+            Self::Episodes => "episode",
+        }
+    }
+}
+
+/// Elemento de "Tu biblioteca".
+#[derive(Clone, Debug)]
+pub struct LibItem {
+    pub filter: LibFilter,
+    pub title: String,
+    pub subtitle: String,
+    pub image: Option<String>,
+    pub uri: String,
+    /// Playlist propia: se le pueden añadir canciones.
+    pub editable_id: Option<String>,
+}
+
+#[derive(Default)]
+pub struct Library {
+    pub playlists: Vec<Playlist>,
+    pub albums: Vec<AlbumRef>,
+    pub artists: Vec<Artist>,
+    pub shows: Vec<Show>,
+}
+
+/// Ventanas emergentes con formulario.
+pub enum Dialog {
+    Playlist { id: Option<String>, name: String, description: String, public: bool, add: Vec<String> },
+    DeletePlaylist { uri: String, name: String },
+}
+
+/// Mensajes de los hilos de trabajo hacia la interfaz.
+pub enum Msg {
+    LoggedIn(Arc<Api>, User),
+    LoginFailed(String),
+    /// Falló la comprobación inicial (sin red, por ejemplo): se reintenta.
+    ProfileFailed(String),
+    Library(Library),
+    Content(u64, Content),
+    /// Más canciones para la lista que se está viendo.
+    Append(u64, Vec<Track>),
+    Loaded(u64),
+    LoadFailed(u64, String),
+    Search { seq: u64, results: SearchResults, append: bool },
+    Playback(Option<api::PlaybackState>),
+    PlaybackFailed(String),
+    Saved(Vec<(String, bool)>),
+    SavedFailed(Vec<String>),
+    /// La Web API no pudo iniciar la reproducción: probar con Soloist directamente.
+    PlayFallback(String, String),
+    Devices(Vec<Device>),
+    Queue(Vec<Track>),
+    PlaylistCreated(Playlist),
+    LibraryChanged(String),
+    /// Cambió la playlist abierta en el servidor.
+    ContentChanged(String),
+    SoloistDownloaded(Result<PathBuf, String>),
+    Error(String),
+    Info(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Repeat {
+    Off,
+    Context,
+    Track,
+}
+
+impl Repeat {
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "context" => Self::Context,
+            "track" => Self::Track,
+            _ => Self::Off,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Context => "context",
+            Self::Track => "track",
+        }
+    }
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Context,
+            Self::Context => Self::Track,
+            Self::Track => Self::Off,
+        }
+    }
+}
+
+/// Lo que está sonando, venga de Soloist o de la Web API.
+#[derive(Clone, Debug)]
+pub struct NowPlaying {
+    pub uri: String,
+    pub title: String,
+    pub artists: String,
+    /// (nombre, uri) de cada artista, para enlazarlos.
+    pub artist_links: Vec<(String, String)>,
+    pub album: String,
+    pub album_uri: String,
+    pub context_uri: String,
+    pub context_name: String,
+    pub cover: Option<String>,
+    pub cover_large: Option<String>,
+    pub duration_ms: u64,
+    position_ms: u64,
+    anchor: Instant,
+    pub playing: bool,
+    pub shuffle: bool,
+    pub repeat: Repeat,
+    pub volume: u8,
+    pub device: String,
+    pub quality: String,
+}
+
+impl Default for NowPlaying {
+    fn default() -> Self {
+        Self {
+            uri: String::new(),
+            title: String::new(),
+            artists: String::new(),
+            artist_links: Vec::new(),
+            album: String::new(),
+            album_uri: String::new(),
+            context_uri: String::new(),
+            context_name: String::new(),
+            cover: None,
+            cover_large: None,
+            duration_ms: 0,
+            position_ms: 0,
+            anchor: Instant::now(),
+            playing: false,
+            shuffle: false,
+            repeat: Repeat::Off,
+            volume: 50,
+            device: String::new(),
+            quality: String::new(),
+        }
+    }
+}
+
+impl NowPlaying {
+    /// Posición interpolada localmente (para que la barra avance sin pedir nada a la red).
+    pub fn position(&self) -> u64 {
+        let p = if self.playing {
+            self.position_ms + self.anchor.elapsed().as_millis() as u64
+        } else {
+            self.position_ms
+        };
+        if self.duration_ms > 0 { p.min(self.duration_ms) } else { p }
+    }
+    pub fn set_position(&mut self, ms: u64) {
+        self.position_ms = ms;
+        self.anchor = Instant::now();
+    }
+    fn set_playing(&mut self, playing: bool) {
+        let pos = self.position();
+        self.playing = playing;
+        self.set_position(pos);
+    }
+}
+
+#[derive(Default)]
+pub struct SoloistStatus {
+    pub connected: bool,
+    pub logged_in: bool,
+    pub is_active: bool,
+    pub message: String,
+    pub days_left: Option<u32>,
+}
+
+#[derive(Clone)]
+pub enum Ctl {
+    TogglePlay,
+    Next,
+    Prev,
+    Seek(u64),
+    Volume(u8),
+    Shuffle(bool),
+    Repeat(Repeat),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Sleep {
+    At(Instant),
+    EndOfTrack,
+}
+
+/// Qué reproducir. Si el contexto falla se prueba con `uris`.
+#[derive(Default)]
+pub struct PlayReq {
+    pub context_uri: Option<String>,
+    pub uris: Vec<String>,
+    pub offset: Option<String>,
+    pub position_ms: u64,
+    /// `Some(true)` = empezar en aleatorio.
+    pub shuffle: Option<bool>,
+}
+
+// ───────────────────────────── App ─────────────────────────────
+
+/// Reproducir listas sueltas: la Web API acepta un máximo práctico de URIs por petición.
+const MAX_URIS: usize = 100;
+
+pub struct MicroMusicApp {
+    pub(crate) ctx: egui::Context,
+    pub(crate) config: Config,
+    pub(crate) draft: Config,
+    pub(crate) api: Option<Arc<Api>>,
+    pub(crate) user: Option<User>,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    sol_rx: Option<Receiver<SoloistEvent>>,
+    pub(crate) soloist: Option<Soloist>,
+    pub(crate) sol: SoloistStatus,
+    /// Id de Soloist en Spotify Connect, recordado para no preguntarlo en cada canción.
+    sol_device: Arc<Mutex<Option<String>>>,
+    pub(crate) updating: bool,
+    update_failed_at: Option<Instant>,
+    media: Option<Media>,
+
+    pub(crate) view: View,
+    history: Vec<View>,
+    forward: Vec<View>,
+    /// Número de la carga actual; los hilos de cargas anteriores paran al ver que cambió.
+    seq: Arc<AtomicU64>,
+    pub(crate) loading: bool,
+    pub(crate) content: Content,
+    home_cache: Option<(Instant, Content)>,
+    pub(crate) library: Vec<LibItem>,
+    pub(crate) library_loaded: bool,
+    pub(crate) lib_filter: LibFilter,
+    pub(crate) lib_query: String,
+    pub(crate) top_range: &'static str,
+
+    pub(crate) filter: String,
+    pub(crate) sort: Sort,
+    pub(crate) sort_desc: bool,
+    visible: Vec<usize>,
+    visible_key: (u64, usize, String, Sort, bool),
+
+    pub(crate) search_query: String,
+    pub(crate) search_tab: SearchTab,
+    pub(crate) search: Option<SearchResults>,
+    pub(crate) search_more: bool,
+    search_done: (String, SearchTab),
+    search_typed: Option<Instant>,
+    pub(crate) focus_search: bool,
+
+    pub(crate) login_pending: bool,
+    pub(crate) session_expired: bool,
+    last_profile: Instant,
+
+    pub(crate) now: NowPlaying,
+    pub(crate) queue: Vec<Entity>,
+    pub(crate) previous: Vec<Entity>,
+    pub(crate) show_queue: bool,
+    pub(crate) show_now: bool,
+    pub(crate) mini: bool,
+    pub(crate) mini_prev_size: egui::Vec2,
+    pub(crate) devices: Option<Vec<Device>>,
+    pub(crate) sleep: Option<Sleep>,
+    volume_before_mute: u8,
+    /// ¿Está en la biblioteca? (canciones, álbumes, artistas, playlists…)
+    pub(crate) saved: HashMap<String, bool>,
+    /// URIs visibles cuyo estado aún no conocemos.
+    pub(crate) want_saved: std::cell::RefCell<HashSet<String>>,
+    asked_saved: HashSet<String>,
+    last_saved_ask: Instant,
+    pub(crate) seek_drag: Option<f32>,
+    pub(crate) volume_drag: Option<f32>,
+    pub(crate) dialog: Option<Dialog>,
+
+    last_poll: Instant,
+    poll_pending: bool,
+    pub(crate) toast: Option<(String, bool, Instant)>,
+}
+
+fn ago(secs: u64) -> Instant {
+    Instant::now().checked_sub(Duration::from_secs(secs)).unwrap_or_else(Instant::now)
+}
+
+fn track_entity(t: &Track) -> Entity {
+    Entity {
+        uri: t.uri.clone(),
+        name: t.name.clone(),
+        artists: api::artist_names(&t.artists),
+        cover: t.cover(64),
+        duration_ms: t.duration_ms,
+        ..Default::default()
+    }
+}
+
+impl MicroMusicApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let config = Config::load();
+        crate::views::apply_theme(&cc.egui_ctx, &config.palette);
+        let (tx, rx) = channel();
+        let mut app = Self {
+            ctx: cc.egui_ctx.clone(),
+            draft: config.clone(),
+            config,
+            api: None,
+            user: None,
+            tx,
+            rx,
+            sol_rx: None,
+            soloist: None,
+            sol: SoloistStatus::default(),
+            sol_device: Arc::default(),
+            updating: false,
+            update_failed_at: None,
+            media: Media::new(cc),
+            view: View::Home,
+            history: Vec::new(),
+            forward: Vec::new(),
+            seq: Arc::default(),
+            loading: false,
+            content: Content::None,
+            home_cache: None,
+            library: Vec::new(),
+            library_loaded: false,
+            lib_filter: LibFilter::All,
+            lib_query: String::new(),
+            top_range: "short_term",
+            filter: String::new(),
+            sort: Sort::Default,
+            sort_desc: false,
+            visible: Vec::new(),
+            visible_key: (u64::MAX, 0, String::new(), Sort::Default, false),
+            search_query: String::new(),
+            search_tab: SearchTab::All,
+            search: None,
+            search_more: false,
+            search_done: (String::new(), SearchTab::All),
+            search_typed: None,
+            focus_search: false,
+            login_pending: false,
+            session_expired: false,
+            last_profile: Instant::now(),
+            now: NowPlaying::default(),
+            queue: Vec::new(),
+            previous: Vec::new(),
+            show_queue: false,
+            show_now: false,
+            mini: false,
+            mini_prev_size: egui::vec2(1180.0, 760.0),
+            devices: None,
+            sleep: None,
+            volume_before_mute: 50,
+            saved: HashMap::new(),
+            want_saved: Default::default(),
+            asked_saved: HashSet::new(),
+            last_saved_ask: ago(60),
+            seek_drag: None,
+            volume_drag: None,
+            dialog: None,
+            last_poll: ago(60),
+            poll_pending: false,
+            toast: None,
+        };
+
+        // Sesión guardada de una ejecución anterior.
+        if let (Some(tokens), false) = (Tokens::load(), app.config.client_id.is_empty()) {
+            app.api = Some(Arc::new(Api::new(app.config.client_id.clone(), tokens)));
+            app.load_profile();
+        }
+        // Si soloist.exe se movió, lo buscamos en vez de pedir la ruta.
+        if let Some(path) = updater::locate(&app.config.soloist_path) {
+            if path != app.config.soloist_path.trim() {
+                app.config.soloist_path = path;
+                app.config.save();
+                app.draft = app.config.clone();
+            }
+        }
+        if app.config.autostart_soloist {
+            app.start_soloist();
+        }
+        app
+    }
+
+    // ── Utilidades ──
+
+    pub(crate) fn notify(&mut self, text: impl Into<String>, is_error: bool) {
+        self.toast = Some((text.into(), is_error, Instant::now()));
+    }
+
+    /// Ejecuta `f` con la API en un hilo secundario y manda el resultado a la interfaz.
+    fn spawn(&self, f: impl FnOnce(&Api) -> Msg + Send + 'static) {
+        self.spawn_stream(move |api, send| send(f(api)));
+    }
+
+    /// Como `spawn`, pero puede mandar varios mensajes (listas largas, página a página).
+    fn spawn_stream(&self, f: impl FnOnce(&Api, &dyn Fn(Msg)) + Send + 'static) {
+        let Some(api) = self.api.clone() else { return };
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            f(&api, &|msg| {
+                let _ = tx.send(msg);
+                ctx.request_repaint();
+            });
+        });
+    }
+
+    fn err(e: anyhow::Error) -> Msg {
+        Msg::Error(e.to_string())
+    }
+
+    fn next_seq(&self) -> u64 {
+        self.seq.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn is_current(&self, seq: u64) -> bool {
+        self.seq.load(Ordering::Relaxed) == seq
+    }
+
+    /// ¿Mandamos los controles a Soloist (rápido, local) o a la Web API (mando a distancia)?
+    pub(crate) fn soloist_in_control(&self) -> bool {
+        self.soloist_ready() && self.sol.is_active
+    }
+
+    fn soloist_ready(&self) -> bool {
+        self.soloist.is_some() && self.sol.connected && self.sol.logged_in
+    }
+
+    /// ¿Hay otro dispositivo (móvil, otro PC…) con la sesión de Spotify ahora mismo?
+    pub(crate) fn other_device_active(&self) -> bool {
+        !self.now.device.is_empty() && self.now.device != self.config.device_name
+    }
+
+    /// Soloist listo y sin otro dispositivo activo: los controles van a este PC.
+    fn should_use_soloist(&self) -> bool {
+        self.soloist_in_control() || (self.soloist_ready() && !self.other_device_active())
+    }
+
+    pub(crate) fn user_id(&self) -> &str {
+        self.user.as_ref().map(|u| u.id.as_str()).unwrap_or("")
+    }
+
+    // ── Sesión ──
+
+    fn load_profile(&mut self) {
+        self.last_profile = Instant::now();
+        let Some(api) = self.api.clone() else { return };
+        self.spawn(move |a| match a.me() {
+            Ok(user) => Msg::LoggedIn(api, user),
+            Err(e) => Msg::ProfileFailed(e.to_string()),
+        });
+    }
+
+    pub(crate) fn login(&mut self) {
+        if self.config.client_id.trim().is_empty() {
+            self.notify("Primero escribe tu Client ID en Ajustes", true);
+            self.navigate(View::Settings);
+            return;
+        }
+        if self.login_pending {
+            return;
+        }
+        self.login_pending = true;
+        let client_id = self.config.client_id.trim().to_owned();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let msg = match auth::login(&client_id) {
+                Ok(tokens) => {
+                    let api = Arc::new(Api::new(client_id, tokens));
+                    match api.me() {
+                        Ok(user) => Msg::LoggedIn(api, user),
+                        Err(e) => Msg::LoginFailed(e.to_string()),
+                    }
+                }
+                Err(e) => Msg::LoginFailed(e.to_string()),
+            };
+            let _ = tx.send(msg);
+            ctx.request_repaint();
+        });
+    }
+
+    pub(crate) fn logout(&mut self) {
+        Tokens::delete();
+        self.close_session();
+        self.notify("Sesión cerrada", false);
+    }
+
+    fn close_session(&mut self) {
+        self.next_seq();
+        self.api = None;
+        self.user = None;
+        self.library.clear();
+        self.library_loaded = false;
+        self.home_cache = None;
+        self.saved.clear();
+        self.asked_saved.clear();
+        self.content = Content::None;
+        self.search = None;
+        self.loading = false;
+    }
+
+    /// Trata un error de cualquier petición. La sesión caducada no se muestra como error:
+    /// deja la app en "vuelve a entrar", que es un solo clic.
+    fn handle_error(&mut self, e: String) {
+        if e.starts_with(auth::EXPIRED) {
+            if self.api.is_some() {
+                Tokens::delete();
+                self.close_session();
+                self.session_expired = true;
+            }
+        } else {
+            self.notify(e, true);
+        }
+    }
+
+    pub(crate) fn load_library(&self) {
+        self.spawn(|api| {
+            // En paralelo: son cuatro listas independientes.
+            let r = std::thread::scope(|s| {
+                let p = s.spawn(|| api.my_playlists());
+                let a = s.spawn(|| api.saved_albums());
+                let r = s.spawn(|| api.followed_artists());
+                let sh = s.spawn(|| api.saved_shows());
+                let lost = || anyhow::anyhow!("hilo interrumpido");
+                anyhow::Ok(Library {
+                    playlists: p.join().map_err(|_| lost())??,
+                    albums: a.join().map_err(|_| lost())??,
+                    artists: r.join().map_err(|_| lost())??,
+                    shows: sh.join().map_err(|_| lost())??,
+                })
+            });
+            match r {
+                Ok(l) => Msg::Library(l),
+                Err(e) => Self::err(e),
+            }
+        });
+    }
+
+    fn set_library(&mut self, l: Library) {
+        let me = self.user_id().to_owned();
+        let mut items = Vec::new();
+        for p in l.playlists {
+            let owner = p.owner.display_name.clone().unwrap_or(p.owner.id.clone());
+            let count = p.total().map(|n| format!(" · {n}")).unwrap_or_default();
+            items.push(LibItem {
+                filter: LibFilter::Playlists,
+                subtitle: format!("Playlist · {owner}{count}"),
+                image: api::pick_image(&p.images, 64),
+                editable_id: (p.owner.id == me || p.collaborative).then(|| p.id.clone()),
+                title: p.name,
+                uri: p.uri,
+            });
+        }
+        for a in l.albums {
+            items.push(LibItem {
+                filter: LibFilter::Albums,
+                subtitle: format!("Álbum · {}", api::artist_names(&a.artists)),
+                image: api::pick_image(&a.images, 64),
+                title: a.name,
+                uri: a.uri,
+                editable_id: None,
+            });
+        }
+        for a in l.artists {
+            items.push(LibItem {
+                filter: LibFilter::Artists,
+                subtitle: "Artista".into(),
+                image: api::pick_image(&a.images, 64),
+                title: a.name,
+                uri: a.uri,
+                editable_id: None,
+            });
+        }
+        for s in l.shows {
+            items.push(LibItem {
+                filter: LibFilter::Shows,
+                subtitle: format!("Podcast · {}", s.publisher.unwrap_or_default()),
+                image: api::pick_image(&s.images, 64),
+                title: s.name,
+                uri: s.uri,
+                editable_id: None,
+            });
+        }
+        for i in &items {
+            crate::views::need_fonts(&self.ctx, &i.title);
+            self.saved.insert(i.uri.clone(), true);
+        }
+        self.library = items;
+        self.library_loaded = true;
+    }
+
+    // ── Soloist ──
+
+    pub(crate) fn start_soloist(&mut self) {
+        self.soloist = None;
+        self.sol = SoloistStatus::default();
+        if self.config.soloist_api_key.trim().is_empty() {
+            self.sol.message = "Falta la API key de Soloist".into();
+            return;
+        }
+        if self.config.soloist_path.trim().is_empty() {
+            self.sol.message = "Falta el reproductor Soloist: pulsa «Descargar»".into();
+            return;
+        }
+        let ctx = self.ctx.clone();
+        // Canal nuevo en cada arranque: así un "me he cerrado" del Soloist anterior no
+        // afecta al que acaba de empezar.
+        let (tx, rx) = channel();
+        self.sol_rx = Some(rx);
+        match Soloist::start(
+            self.config.soloist_path.trim(),
+            self.config.soloist_api_key.trim(),
+            &self.config.device_name,
+            &self.config.normalization,
+            tx,
+            move || ctx.request_repaint(),
+        ) {
+            Ok(s) => {
+                self.soloist = Some(s);
+                self.sol.message = "Arrancando…".into();
+            }
+            Err(e) => {
+                self.sol.message = e.to_string();
+                self.notify(format!("Reproductor: {e}"), true);
+            }
+        }
+    }
+
+    pub(crate) fn stop_soloist(&mut self) {
+        self.soloist = None;
+        self.sol = SoloistStatus { message: "Detenido".into(), ..Default::default() };
+    }
+
+    /// Descarga la última versión oficial de Soloist y, al terminar, la instala y arranca.
+    pub(crate) fn update_soloist(&mut self) {
+        if self.updating {
+            return;
+        }
+        self.updating = true;
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::SoloistDownloaded(updater::download().map_err(|e| e.to_string())));
+            ctx.request_repaint();
+        });
+    }
+
+    fn finish_update(&mut self, r: Result<PathBuf, String>) {
+        self.updating = false;
+        let result = r.and_then(|new_exe| {
+            self.stop_soloist();
+            updater::install(&new_exe).map_err(|e| e.to_string())
+        });
+        match result {
+            Ok(path) => {
+                self.config.soloist_path = path.to_string_lossy().into_owned();
+                self.config.save();
+                self.draft.soloist_path = self.config.soloist_path.clone();
+                self.update_failed_at = None;
+                self.notify("Reproductor actualizado", false);
+            }
+            Err(e) => {
+                self.update_failed_at = Some(Instant::now());
+                self.notify(format!("No se pudo actualizar el reproductor: {e}"), true);
+            }
+        }
+        if self.soloist.is_none() {
+            self.start_soloist();
+        }
+    }
+
+    fn handle_soloist(&mut self, e: SoloistEvent) {
+        match e {
+            SoloistEvent::Connected => {
+                self.sol.connected = true;
+                self.sol.message.clear();
+                self.sol.days_left = soloist::days_left();
+            }
+            SoloistEvent::Stopped(reason) => {
+                // Si murió el proceso, `tick` verá su código de salida y decidirá.
+                self.sol.connected = false;
+                self.sol.is_active = false;
+                self.sol.message = reason;
+            }
+            SoloistEvent::Auth { logged_in, is_active } => {
+                self.sol.logged_in = logged_in;
+                self.sol.is_active = is_active;
+                if is_active {
+                    self.now.device = self.config.device_name.clone();
+                    if let Some(s) = &self.soloist {
+                        s.send(SoloistCommand::GetState);
+                        s.send(SoloistCommand::GetQueue);
+                    }
+                } else {
+                    // Otro dispositivo tomó el control: preguntamos cuál enseguida.
+                    self.last_poll = ago(60);
+                }
+            }
+            SoloistEvent::Track(t) => {
+                if t.uri.is_empty() {
+                    return;
+                }
+                if self.sleep == Some(Sleep::EndOfTrack) && !self.now.uri.is_empty() && t.uri != self.now.uri {
+                    self.sleep = None;
+                    if let Some(s) = &self.soloist {
+                        s.send(SoloistCommand::Pause);
+                    }
+                }
+                crate::views::need_fonts(&self.ctx, &t.name);
+                crate::views::need_fonts(&self.ctx, &t.artists);
+                self.now.uri = t.uri;
+                self.now.title = t.name;
+                self.now.artists = t.artists;
+                self.now.artist_links = t.artist_links;
+                self.now.album = t.album;
+                self.now.album_uri = t.album_uri;
+                self.now.cover_large = t.cover_large.or_else(|| t.cover.clone());
+                self.now.cover = t.cover;
+                self.now.duration_ms = t.duration_ms;
+                self.now.device = self.config.device_name.clone();
+            }
+            SoloistEvent::Context(c) => {
+                self.now.context_uri = c.uri;
+                self.now.context_name = c.name;
+            }
+            SoloistEvent::Quality(q) => self.now.quality = q,
+            SoloistEvent::Status(s) => {
+                let playing = s == "playing" || s == "buffering";
+                self.now.set_playing(playing);
+            }
+            SoloistEvent::Position { position_ms, advancing } => {
+                self.now.set_position(position_ms);
+                self.now.playing = advancing;
+            }
+            SoloistEvent::Volume(v) => self.now.volume = v,
+            SoloistEvent::Options { shuffle, repeat } => {
+                self.now.shuffle = shuffle;
+                self.now.repeat = Repeat::from_str(&repeat);
+            }
+            SoloistEvent::Queue { previous, upcoming } => {
+                self.previous = previous;
+                self.set_queue(upcoming);
+            }
+            SoloistEvent::Error(m) => self.notify(format!("Reproductor: {m}"), true),
+        }
+    }
+
+    fn set_queue(&mut self, q: Vec<Entity>) {
+        for e in &q {
+            crate::views::need_fonts(&self.ctx, &e.name);
+            crate::views::need_fonts(&self.ctx, &e.artists);
+        }
+        self.queue = q;
+    }
+
+    // ── Navegación y carga de datos ──
+
+    pub(crate) fn navigate(&mut self, view: View) {
+        self.show_now = false;
+        if self.view != view {
+            self.history.push(self.view.clone());
+            self.forward.clear();
+            if self.history.len() > 50 {
+                self.history.remove(0);
+            }
+        }
+        self.view = view;
+        self.enter_view();
+    }
+
+    pub(crate) fn back(&mut self) {
+        if self.show_now {
+            self.show_now = false;
+        } else if let Some(v) = self.history.pop() {
+            self.forward.push(std::mem::replace(&mut self.view, v));
+            self.enter_view();
+        }
+    }
+
+    pub(crate) fn go_forward(&mut self) {
+        if let Some(v) = self.forward.pop() {
+            self.history.push(std::mem::replace(&mut self.view, v));
+            self.enter_view();
+        }
+    }
+
+    pub(crate) fn can_go_back(&self) -> bool {
+        !self.history.is_empty() || self.show_now
+    }
+    pub(crate) fn can_go_forward(&self) -> bool {
+        !self.forward.is_empty()
+    }
+
+    fn enter_view(&mut self) {
+        // Liberamos las carátulas de la pantalla anterior para mantener baja la RAM.
+        self.filter.clear();
+        self.sort = Sort::Default;
+        self.sort_desc = false;
+        self.focus_search = self.view == View::Search;
+        self.content = Content::None;
+        self.load_view();
+    }
+
+    pub(crate) fn load_view(&mut self) {
+        let seq = self.next_seq();
+        if self.api.is_none() {
+            self.loading = false;
+            return;
+        }
+        self.loading = true;
+        match self.view.clone() {
+            View::Home => {
+                if let Some((at, c)) = &self.home_cache {
+                    if at.elapsed() < Duration::from_secs(300) {
+                        self.content = c.clone();
+                        self.loading = false;
+                        return;
+                    }
+                }
+                self.spawn(move |api| match api.recently_played() {
+                    // Sin el permiso nuevo, "lo más escuchado" falla: mostramos el resto.
+                    Ok(recent) => Msg::Content(
+                        seq,
+                        Content::Home {
+                            recent,
+                            top_tracks: api.top_tracks("short_term").unwrap_or_default(),
+                            top_artists: api.top_artists("short_term").unwrap_or_default(),
+                        },
+                    ),
+                    Err(e) => Msg::LoadFailed(seq, e.to_string()),
+                })
+            }
+            View::Top => {
+                let range = self.top_range;
+                self.spawn(move |api| match api.top_tracks(range) {
+                    Ok(tracks) => Msg::Content(
+                        seq,
+                        Content::Tracks(TrackList {
+                            title: "Lo que más escuchas".into(),
+                            tracks,
+                            show_album: true,
+                            ..Default::default()
+                        }),
+                    ),
+                    Err(e) => Msg::LoadFailed(seq, e.to_string()),
+                })
+            }
+            View::Liked => {
+                let list = TrackList {
+                    title: "Canciones que te gustan".into(),
+                    context_uri: Some(format!("spotify:user:{}:collection", self.user_id())),
+                    show_album: true,
+                    ..Default::default()
+                };
+                self.stream_list(seq, list, |api, f| api.liked_tracks(f));
+            }
+            View::Episodes => self.spawn(move |api| match api.saved_episodes() {
+                Ok(tracks) => Msg::Content(
+                    seq,
+                    Content::Tracks(TrackList {
+                        title: "Tus episodios".into(),
+                        subtitle: format!("{} episodios guardados", tracks.len()),
+                        kind: ListKind::Show,
+                        tracks,
+                        ..Default::default()
+                    }),
+                ),
+                Err(e) => Msg::LoadFailed(seq, e.to_string()),
+            }),
+            View::Playlist(id) => {
+                let me = self.user_id().to_owned();
+                let current = self.seq.clone();
+                self.spawn_stream(move |api, send| {
+                    let meta = match api.playlist(&id) {
+                        Ok(m) => m,
+                        Err(e) => return send(Msg::LoadFailed(seq, e.to_string())),
+                    };
+                    let owner = meta.owner.display_name.clone().unwrap_or(meta.owner.id.clone());
+                    let owned = meta.owner.id == me;
+                    let description = plain_text(meta.description.as_deref().unwrap_or(""));
+                    let mut list = TrackList {
+                        kind: ListKind::Playlist {
+                            id: id.clone(),
+                            editable: owned || meta.collaborative,
+                            owned,
+                            public: meta.public.unwrap_or(false),
+                            description: description.clone(),
+                        },
+                        title: meta.name.clone(),
+                        subtitle: format!("Playlist de {owner}"),
+                        description,
+                        image: api::pick_image(&meta.images, 200),
+                        context_uri: Some(meta.uri.clone()),
+                        show_album: true,
+                        total: meta.total(),
+                        ..Default::default()
+                    };
+                    send(Msg::Content(seq, Content::Tracks(list.clone())));
+                    let r = api.playlist_tracks(&id, &mut |tracks, _| {
+                        send(Msg::Append(seq, tracks));
+                        current.load(Ordering::Relaxed) == seq
+                    });
+                    match r {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            list.note = Some(
+                                "Spotify solo deja ver aquí las canciones de tus propias playlists. \
+                                 Esta puedes reproducirla entera y ver lo que viene en la cola."
+                                    .into(),
+                            );
+                            send(Msg::Content(seq, Content::Tracks(list)));
+                        }
+                        Err(e) => send(Msg::Error(e.to_string())),
+                    }
+                    send(Msg::Loaded(seq));
+                })
+            }
+            View::Album(id) => self.spawn(move |api| match api.album(&id) {
+                Ok((album, tracks)) => {
+                    let year: String = album.release_date.as_deref().unwrap_or("").chars().take(4).collect();
+                    let minutes = tracks.iter().map(|t| t.duration_ms).sum::<u64>() / 60_000;
+                    let artists = api::artist_names(&album.artists);
+                    Msg::Content(
+                        seq,
+                        Content::Tracks(TrackList {
+                            kind: ListKind::Album,
+                            title: album.name.clone(),
+                            subtitle: format!("{artists} · {year} · {} canciones · {minutes} min", tracks.len()),
+                            image: api::pick_image(&album.images, 200),
+                            context_uri: Some(album.uri.clone()),
+                            tracks: tracks
+                                .into_iter()
+                                .map(|mut t| {
+                                    // Las canciones de un álbum no traen el álbum: lo añadimos.
+                                    t.album.get_or_insert_with(|| album.clone());
+                                    t
+                                })
+                                .collect(),
+                            ..Default::default()
+                        }),
+                    )
+                }
+                Err(e) => Msg::LoadFailed(seq, e.to_string()),
+            }),
+            View::Artist(id) => self.spawn(move |api| {
+                let artist = match api.artist(&id) {
+                    Ok(a) => a,
+                    Err(e) => return Msg::LoadFailed(seq, e.to_string()),
+                };
+                let popular = api.artist_popular(&artist).unwrap_or_default();
+                match api.artist_albums(&id) {
+                    Ok(albums) => Msg::Content(seq, Content::Artist { artist, popular, albums }),
+                    Err(e) => Msg::LoadFailed(seq, e.to_string()),
+                }
+            }),
+            View::Show(id) => {
+                let current = self.seq.clone();
+                self.spawn_stream(move |api, send| {
+                    let show = match api.show(&id) {
+                        Ok(s) => s,
+                        Err(e) => return send(Msg::LoadFailed(seq, e.to_string())),
+                    };
+                    let publisher = show.publisher.clone().unwrap_or_default();
+                    send(Msg::Content(
+                        seq,
+                        Content::Tracks(TrackList {
+                            kind: ListKind::Show,
+                            title: show.name.clone(),
+                            subtitle: if publisher.is_empty() { "Podcast".into() } else { format!("Podcast · {publisher}") },
+                            description: show.description.clone().unwrap_or_default(),
+                            image: api::pick_image(&show.images, 200),
+                            context_uri: Some(show.uri.clone()),
+                            ..Default::default()
+                        }),
+                    ));
+                    let r = api.show_episodes(&show, &mut |t, _| {
+                        send(Msg::Append(seq, t));
+                        current.load(Ordering::Relaxed) == seq
+                    });
+                    if let Err(e) = r {
+                        send(Msg::Error(e.to_string()));
+                    }
+                    send(Msg::Loaded(seq));
+                })
+            }
+            View::Search | View::Library | View::Settings => self.loading = false,
+        }
+    }
+
+    /// Muestra la lista en cuanto llega la primera página y va añadiendo el resto.
+    fn stream_list(
+        &self,
+        seq: u64,
+        list: TrackList,
+        load: impl FnOnce(&Api, &mut dyn FnMut(Vec<Track>, Option<u32>) -> bool) -> anyhow::Result<()> + Send + 'static,
+    ) {
+        let current = self.seq.clone();
+        self.spawn_stream(move |api, send| {
+            let mut head = Some(list);
+            let r = load(api, &mut |tracks, total| {
+                if let Some(mut l) = head.take() {
+                    l.total = total;
+                    send(Msg::Content(seq, Content::Tracks(l)));
+                }
+                send(Msg::Append(seq, tracks));
+                current.load(Ordering::Relaxed) == seq
+            });
+            send(match r {
+                Ok(()) => Msg::Loaded(seq),
+                Err(e) => Msg::LoadFailed(seq, e.to_string()),
+            });
+        });
+    }
+
+    /// Índices de las canciones que se ven tras aplicar filtro y orden.
+    pub(crate) fn visible_tracks(&mut self) -> &[usize] {
+        let Content::Tracks(list) = &self.content else {
+            self.visible.clear();
+            self.visible_key.0 = u64::MAX;
+            return &self.visible;
+        };
+        let key = (self.seq.load(Ordering::Relaxed), list.tracks.len(), self.filter.clone(), self.sort, self.sort_desc);
+        if key != self.visible_key {
+            self.visible = arrange(&list.tracks, &self.filter, self.sort, self.sort_desc);
+            self.visible_key = key;
+        }
+        &self.visible
+    }
+
+    // ── Búsqueda ──
+
+    /// Llamar al cambiar el texto: busca sola cuando el usuario deja de escribir.
+    pub(crate) fn search_changed(&mut self) {
+        self.search_typed = Some(Instant::now());
+        self.ctx.request_repaint_after(Duration::from_millis(400));
+    }
+
+    pub(crate) fn run_search(&mut self) {
+        self.search_typed = None;
+        let q = self.search_query.trim().to_owned();
+        if q.is_empty() {
+            self.search = None;
+            self.search_done.0.clear();
+            return;
+        }
+        if self.search_done == (q.clone(), self.search_tab) {
+            return;
+        }
+        self.search_done = (q, self.search_tab);
+        self.fetch_search(0);
+    }
+
+    pub(crate) fn search_next_page(&mut self) {
+        let n = self.search.as_ref().map_or(0, |r| match self.search_tab {
+            SearchTab::All => 0,
+            SearchTab::Tracks => r.tracks.as_ref().map_or(0, |p| p.items.len()),
+            SearchTab::Artists => r.artists.as_ref().map_or(0, |p| p.items.len()),
+            SearchTab::Albums => r.albums.as_ref().map_or(0, |p| p.items.len()),
+            SearchTab::Playlists => r.playlists.as_ref().map_or(0, |p| p.items.len()),
+            SearchTab::Shows => r.shows.as_ref().map_or(0, |p| p.items.len()),
+            SearchTab::Episodes => r.episodes.as_ref().map_or(0, |p| p.items.len()),
+        });
+        if n > 0 && !self.loading {
+            self.fetch_search(n);
+        }
+    }
+
+    fn fetch_search(&mut self, offset: usize) {
+        if self.api.is_none() {
+            return;
+        }
+        let seq = self.next_seq();
+        self.loading = true;
+        let (q, types) = (self.search_done.0.clone(), self.search_tab.types());
+        self.spawn(move |api| match api.search(&q, types, offset) {
+            Ok(results) => Msg::Search { seq, results, append: offset > 0 },
+            Err(e) => Msg::LoadFailed(seq, e.to_string()),
+        });
+    }
+
+    /// Guarda la búsqueda en "recientes" (al abrir o reproducir un resultado).
+    pub(crate) fn remember_search(&mut self) {
+        let q = self.search_done.0.clone();
+        if q.is_empty() || self.config.recent_searches.first() == Some(&q) {
+            return;
+        }
+        self.config.recent_searches.retain(|s| *s != q);
+        self.config.recent_searches.insert(0, q);
+        self.config.recent_searches.truncate(10);
+        self.config.save();
+    }
+
+    fn set_search(&mut self, new: SearchResults, append: bool) {
+        fn join<T>(old: &mut Option<api::Paging<T>>, new: Option<api::Paging<T>>) {
+            if let (Some(o), Some(mut n)) = (old.as_mut(), new) {
+                o.items.append(&mut n.items);
+                o.next = n.next;
+            }
+        }
+        let names = new.tracks.iter().flat_map(|p| p.items.iter()).chain(new.episodes.iter().flat_map(|p| p.items.iter().flatten()));
+        for t in names {
+            self.fonts_for(t);
+        }
+        for a in new.artists.iter().flat_map(|p| p.items.iter().flatten()) {
+            crate::views::need_fonts(&self.ctx, &a.name);
+        }
+        match (&mut self.search, append) {
+            (Some(old), true) => {
+                join(&mut old.tracks, new.tracks);
+                join(&mut old.artists, new.artists);
+                join(&mut old.albums, new.albums);
+                join(&mut old.playlists, new.playlists);
+                join(&mut old.shows, new.shows);
+                join(&mut old.episodes, new.episodes);
+            }
+            _ => self.search = Some(new),
+        }
+        let r = self.search.as_ref();
+        self.search_more = r.is_some_and(|r| match self.search_tab {
+            SearchTab::All => false,
+            SearchTab::Tracks => r.tracks.as_ref().is_some_and(|p| p.next.is_some()),
+            SearchTab::Artists => r.artists.as_ref().is_some_and(|p| p.next.is_some()),
+            SearchTab::Albums => r.albums.as_ref().is_some_and(|p| p.next.is_some()),
+            SearchTab::Playlists => r.playlists.as_ref().is_some_and(|p| p.next.is_some()),
+            SearchTab::Shows => r.shows.as_ref().is_some_and(|p| p.next.is_some()),
+            SearchTab::Episodes => r.episodes.as_ref().is_some_and(|p| p.next.is_some()),
+        });
+    }
+
+    fn fonts_for(&self, t: &Track) {
+        crate::views::need_fonts(&self.ctx, &t.name);
+        for a in &t.artists {
+            crate::views::need_fonts(&self.ctx, &a.name);
+        }
+    }
+
+    // ── Reproducción ──
+
+    pub(crate) fn play(&mut self, req: PlayReq) {
+        if self.api.is_none() {
+            self.notify("Inicia sesión para reproducir", true);
+            return;
+        }
+        if let Some(on) = req.shuffle {
+            self.now.shuffle = on;
+        }
+        // Si está sonando en otro dispositivo, seguimos ahí; si no, suena en este PC.
+        let stay = self.other_device_active() && self.now.playing;
+        let device_name = (self.soloist_ready() && !stay).then(|| self.config.device_name.clone());
+        // URI que Soloist puede reproducir directamente si la Web API falla.
+        let fallback = req
+            .offset
+            .clone()
+            .or_else(|| req.uris.first().cloned())
+            .or_else(|| req.context_uri.clone())
+            .unwrap_or_default();
+        let cached = self.sol_device.clone();
+        self.spawn(move |api| {
+            let mut last = String::new();
+            // Dos intentos: el id recordado puede haber cambiado.
+            for attempt in 0..2 {
+                let device = match &device_name {
+                    None => None,
+                    Some(name) => {
+                        let known = cached.lock().ok().and_then(|c| c.clone()).filter(|_| attempt == 0);
+                        let id = known.or_else(|| api.find_device(name).ok().flatten());
+                        if let Ok(mut c) = cached.lock() {
+                            c.clone_from(&id);
+                        }
+                        if id.is_none() {
+                            last = "404: el reproductor aún no aparece en Spotify".into();
+                            continue;
+                        }
+                        id
+                    }
+                };
+                let dev = device.as_deref();
+                if let Some(on) = req.shuffle {
+                    let _ = api.shuffle_on(dev, on);
+                }
+                let mut r = match &req.context_uri {
+                    Some(c) => api.play(dev, Some(c), None, req.offset.as_deref(), req.position_ms),
+                    None => api.play(dev, None, Some(&req.uris), None, req.position_ms),
+                };
+                if r.is_err() && req.context_uri.is_some() && !req.uris.is_empty() {
+                    r = api.play(dev, None, Some(&req.uris), None, req.position_ms);
+                }
+                match r {
+                    Ok(()) => return Msg::Info(String::new()),
+                    Err(e) => last = e.to_string(),
+                }
+                if device_name.is_none() {
+                    break;
+                }
+            }
+            Msg::PlayFallback(fallback, last)
+        });
+        self.last_poll = ago(2);
+    }
+
+    /// Reproduce la canción `pos` de una lista ya ordenada. `context` solo si la lista se ve
+    /// en su orden original; si no, se respeta el orden que el usuario tiene en pantalla.
+    pub(crate) fn play_tracks(&mut self, tracks: &[&Track], pos: usize, context: Option<String>) {
+        let Some(first) = tracks.get(pos) else { return };
+        let uris = tracks[pos..].iter().filter(|t| !t.is_local).take(MAX_URIS).map(|t| t.uri.clone()).collect();
+        // Los episodios siguen por donde se dejaron.
+        let position_ms = first
+            .resume_point
+            .as_ref()
+            .filter(|r| first.is_episode() && !r.fully_played)
+            .map_or(0, |r| r.resume_position_ms);
+        self.play(PlayReq { offset: context.is_some().then(|| first.uri.clone()), context_uri: context, uris, position_ms, shuffle: None });
+    }
+
+    pub(crate) fn play_visible(&mut self, pos: usize) {
+        let order = self.visible_tracks().to_vec();
+        let plain = self.filter.is_empty() && self.sort == Sort::Default;
+        let Content::Tracks(list) = std::mem::replace(&mut self.content, Content::None) else { return };
+        let tracks: Vec<&Track> = order.iter().filter_map(|i| list.tracks.get(*i)).collect();
+        self.play_tracks(&tracks, pos, list.context_uri.clone().filter(|_| plain));
+        self.content = Content::Tracks(list);
+    }
+
+    pub(crate) fn add_to_queue(&mut self, uri: String) {
+        // Soloist solo acepta canciones en su cola local; los episodios van por la Web API.
+        if self.soloist_in_control() && uri.starts_with("spotify:track:") {
+            if let Some(s) = &self.soloist {
+                s.send(SoloistCommand::AddToQueue(uri));
+                s.send(SoloistCommand::GetQueue);
+            }
+            self.notify("Añadida a la cola", false);
+        } else {
+            self.spawn(move |api| match api.queue(&uri) {
+                Ok(()) => Msg::Info("Añadida a la cola".into()),
+                Err(e) => Self::err(e),
+            });
+        }
+    }
+
+    /// Salta hasta la canción `index` de la cola.
+    pub(crate) fn skip_to(&mut self, index: usize) {
+        if self.soloist_in_control() {
+            if let Some(s) = &self.soloist {
+                for _ in 0..=index {
+                    s.send(SoloistCommand::Next);
+                }
+            }
+        } else {
+            self.spawn(move |api| {
+                for _ in 0..=index {
+                    if let Err(e) = api.next() {
+                        return Self::err(e);
+                    }
+                }
+                Msg::Info(String::new())
+            });
+        }
+    }
+
+    pub(crate) fn toggle_mute(&mut self) {
+        if self.now.volume > 0 {
+            self.volume_before_mute = self.now.volume;
+            self.control(Ctl::Volume(0));
+        } else {
+            self.control(Ctl::Volume(self.volume_before_mute.max(5)));
+        }
+    }
+
+    pub(crate) fn control(&mut self, c: Ctl) {
+        // Actualización optimista para que la interfaz responda al instante.
+        match &c {
+            Ctl::TogglePlay => {
+                let p = !self.now.playing;
+                self.now.set_playing(p);
+            }
+            Ctl::Seek(ms) => self.now.set_position(*ms),
+            Ctl::Volume(v) => self.now.volume = *v,
+            Ctl::Shuffle(on) => self.now.shuffle = *on,
+            Ctl::Repeat(r) => self.now.repeat = *r,
+            Ctl::Next | Ctl::Prev => {}
+        }
+
+        if self.should_use_soloist() {
+            let Some(s) = &self.soloist else { return };
+            if !self.sol.is_active {
+                // Tiene la sesión pero no es el dispositivo activo: lo activamos.
+                s.send(SoloistCommand::Activate);
+                if matches!(c, Ctl::TogglePlay) && self.now.playing && !self.now.uri.is_empty() {
+                    s.send(SoloistCommand::Play(Some(self.now.uri.clone())));
+                    if self.now.position() > 0 {
+                        s.send(SoloistCommand::Seek(self.now.position()));
+                    }
+                    return;
+                }
+            }
+            s.send(match c {
+                Ctl::TogglePlay if self.now.playing => SoloistCommand::Play(None),
+                Ctl::TogglePlay => SoloistCommand::Pause,
+                Ctl::Next => SoloistCommand::Next,
+                Ctl::Prev => SoloistCommand::Prev,
+                Ctl::Seek(ms) => SoloistCommand::Seek(ms),
+                Ctl::Volume(v) => SoloistCommand::Volume(v),
+                Ctl::Shuffle(on) => SoloistCommand::Shuffle(on),
+                Ctl::Repeat(r) => SoloistCommand::Repeat(r.as_str().to_owned()),
+            });
+            return;
+        }
+
+        if self.api.is_none() {
+            return;
+        }
+        let playing = self.now.playing;
+        self.spawn(move |api| {
+            let r = match c {
+                Ctl::TogglePlay if playing => api.resume(),
+                Ctl::TogglePlay => api.pause(),
+                Ctl::Next => api.next(),
+                Ctl::Prev => api.previous(),
+                Ctl::Seek(ms) => api.seek(ms),
+                Ctl::Volume(v) => api.volume(v),
+                Ctl::Shuffle(on) => api.shuffle(on),
+                Ctl::Repeat(r) => api.repeat(r.as_str()),
+            };
+            match r {
+                Ok(()) => Msg::Info(String::new()),
+                Err(e) if e.to_string().contains("404") => {
+                    Msg::Error("No hay ningún dispositivo de Spotify activo.".into())
+                }
+                Err(e) => Self::err(e),
+            }
+        });
+        self.last_poll = Instant::now().checked_sub(Duration::from_millis(2300)).unwrap_or_else(Instant::now);
+    }
+
+    fn media_key(&mut self, k: MediaKey) {
+        match k {
+            MediaKey::Play if !self.now.playing => self.control(Ctl::TogglePlay),
+            MediaKey::Pause if self.now.playing => self.control(Ctl::TogglePlay),
+            MediaKey::Toggle => self.control(Ctl::TogglePlay),
+            MediaKey::Next => self.control(Ctl::Next),
+            MediaKey::Prev => self.control(Ctl::Prev),
+            MediaKey::Seek(ms) => self.control(Ctl::Seek(ms)),
+            MediaKey::SeekBy(d) => self.control(Ctl::Seek(self.now.position().saturating_add_signed(d))),
+            _ => {}
+        }
+    }
+
+    // ── Biblioteca y playlists ──
+
+    /// Guarda o quita de la biblioteca cualquier cosa: canción, álbum, artista, podcast…
+    pub(crate) fn set_saved(&mut self, uri: String, saved: bool) {
+        self.saved.insert(uri.clone(), saved);
+        let in_library = !uri.starts_with("spotify:track:") && !uri.starts_with("spotify:episode:");
+        self.spawn_stream(move |api, send| match api.set_saved(&uri, saved) {
+            Ok(()) if in_library => {
+                send(Msg::LibraryChanged(if saved { "Añadido a tu biblioteca" } else { "Quitado de tu biblioteca" }.into()))
+            }
+            Ok(()) => {}
+            Err(e) => {
+                send(Msg::Saved(vec![(uri, !saved)]));
+                send(Self::err(e));
+            }
+        });
+    }
+
+    pub(crate) fn save_playlist_dialog(&mut self) {
+        let Some(Dialog::Playlist { id, name, description, public, add }) = self.dialog.take() else { return };
+        let name = name.trim().to_owned();
+        self.spawn(move |api| match id {
+            Some(id) => match api.edit_playlist(&id, &name, description.trim(), public) {
+                Ok(()) => Msg::ContentChanged("Playlist actualizada".into()),
+                Err(e) => Self::err(e),
+            },
+            None => {
+                let created = api.create_playlist(&name, description.trim(), public).and_then(|p| {
+                    if !add.is_empty() {
+                        api.add_to_playlist(&p.id, &add)?;
+                    }
+                    Ok(p)
+                });
+                match created {
+                    Ok(p) => Msg::PlaylistCreated(p),
+                    Err(e) => Self::err(e),
+                }
+            }
+        });
+    }
+
+    pub(crate) fn add_to_playlist(&mut self, id: String, name: String, uri: String) {
+        let open = self.view == View::Playlist(id.clone());
+        self.spawn(move |api| match api.add_to_playlist(&id, &[uri]) {
+            Ok(()) if open => Msg::ContentChanged(format!("Añadida a «{name}»")),
+            Ok(()) => Msg::Info(format!("Añadida a «{name}»")),
+            Err(e) => Self::err(e),
+        });
+    }
+
+    pub(crate) fn remove_from_playlist(&mut self, uri: String) {
+        let Content::Tracks(TrackList { kind: ListKind::Playlist { id, .. }, tracks, .. }) = &mut self.content else {
+            return;
+        };
+        let id = id.clone();
+        tracks.retain(|t| t.uri != uri);
+        self.spawn(move |api| match api.remove_from_playlist(&id, &uri) {
+            Ok(()) => Msg::Info("Quitada de la playlist".into()),
+            Err(e) => Msg::ContentChanged(e.to_string()),
+        });
+    }
+
+    /// Mueve una canción dentro de la playlist abierta (arrastrar y soltar).
+    pub(crate) fn move_track(&mut self, from: usize, to: usize) {
+        let Content::Tracks(TrackList { kind: ListKind::Playlist { id, .. }, tracks, .. }) = &mut self.content else {
+            return;
+        };
+        if from == to || from >= tracks.len() || to >= tracks.len() {
+            return;
+        }
+        let id = id.clone();
+        let t = tracks.remove(from);
+        tracks.insert(to, t);
+        let before = if to > from { to + 1 } else { to };
+        self.spawn(move |api| match api.move_in_playlist(&id, from, before) {
+            Ok(()) => Msg::Info(String::new()),
+            Err(e) => Msg::ContentChanged(e.to_string()),
+        });
+    }
+
+    // ── Cola y dispositivos ──
+
+    pub(crate) fn toggle_queue_panel(&mut self) {
+        self.show_queue = !self.show_queue;
+        if self.show_queue {
+            self.refresh_queue();
+        }
+    }
+
+    fn refresh_queue(&self) {
+        match &self.soloist {
+            Some(s) if self.soloist_in_control() => s.send(SoloistCommand::GetQueue),
+            _ => self.spawn(|api| match api.play_queue() {
+                Ok(q) => Msg::Queue(q),
+                Err(_) => Msg::Info(String::new()),
+            }),
+        }
+    }
+
+    pub(crate) fn load_devices(&mut self) {
+        self.devices = None;
+        self.spawn(|api| match api.devices() {
+            Ok(d) => Msg::Devices(d),
+            Err(e) => Self::err(e),
+        });
+    }
+
+    pub(crate) fn transfer(&mut self, id: String, name: String) {
+        let play = self.now.playing;
+        self.last_poll = Instant::now();
+        self.spawn(move |api| match api.transfer(&id, play) {
+            Ok(()) => Msg::Info(format!("Sonando en {name}")),
+            Err(e) => Self::err(e),
+        });
+    }
+
+    pub(crate) fn transfer_to_soloist(&mut self) {
+        let name = self.config.device_name.clone();
+        let play = self.now.playing;
+        self.spawn(move |api| match api.find_device(&name) {
+            Ok(Some(id)) => match api.transfer(&id, play) {
+                Ok(()) => Msg::Info("Sonando en este PC".into()),
+                Err(e) => Self::err(e),
+            },
+            Ok(None) => Msg::Error("El reproductor de este PC aún no aparece en Spotify. Espera unos segundos.".into()),
+            Err(e) => Self::err(e),
+        });
+    }
+
+    // ── Bucle por frame ──
+
+    fn process_messages(&mut self) {
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                Msg::LoggedIn(api, user) => {
+                    self.login_pending = false;
+                    self.session_expired = false;
+                    self.api = Some(api);
+                    self.user = Some(user);
+                    self.home_cache = None;
+                    self.load_library();
+                    self.load_view();
+                }
+                Msg::LoginFailed(e) => {
+                    self.login_pending = false;
+                    self.notify(e, true);
+                }
+                Msg::ProfileFailed(e) => {
+                    // Sin conexión no se pierde la sesión: `tick` lo reintenta.
+                    if e.starts_with(auth::EXPIRED) {
+                        self.handle_error(e);
+                    } else {
+                        self.notify("Sin conexión con Spotify. Reintentando…", true);
+                    }
+                }
+                Msg::Library(l) => self.set_library(l),
+                Msg::Content(seq, c) if self.is_current(seq) => {
+                    match &c {
+                        Content::Tracks(l) => {
+                            crate::views::need_fonts(&self.ctx, &l.title);
+                            l.tracks.iter().for_each(|t| self.fonts_for(t));
+                            self.loading = matches!(self.view, View::Liked | View::Playlist(_) | View::Show(_));
+                        }
+                        Content::Home { recent, top_tracks, .. } => {
+                            recent.iter().chain(top_tracks).for_each(|t| self.fonts_for(t));
+                            self.home_cache = Some((Instant::now(), c.clone()));
+                            self.loading = false;
+                        }
+                        Content::Artist { artist, .. } => {
+                            crate::views::need_fonts(&self.ctx, &artist.name);
+                            self.loading = false;
+                        }
+                        _ => self.loading = false,
+                    }
+                    self.visible_key.0 = u64::MAX;
+                    self.content = c;
+                }
+                Msg::Append(seq, mut t) if self.is_current(seq) => {
+                    t.iter().for_each(|t| self.fonts_for(t));
+                    if self.view == View::Liked {
+                        self.saved.extend(t.iter().map(|t| (t.uri.clone(), true)));
+                    }
+                    if let Content::Tracks(l) = &mut self.content {
+                        l.tracks.append(&mut t);
+                    }
+                }
+                Msg::Loaded(seq) if self.is_current(seq) => self.loading = false,
+                Msg::LoadFailed(seq, e) if self.is_current(seq) => {
+                    self.loading = false;
+                    if e.starts_with(auth::EXPIRED) {
+                        self.handle_error(e);
+                    } else if matches!(self.content, Content::None) && self.view != View::Search {
+                        self.content = Content::Failed(if e.contains("client scope") {
+                            "Esta pantalla necesita un permiso nuevo. Pulsa «Renovar acceso» arriba.".into()
+                        } else {
+                            e
+                        });
+                    } else {
+                        self.search_done.0.clear();
+                        self.notify(e, true);
+                    }
+                }
+                Msg::Search { seq, results, append } if self.is_current(seq) => {
+                    self.set_search(results, append);
+                    self.loading = false;
+                }
+                // Respuestas de una pantalla que ya no se está viendo.
+                Msg::Content(..) | Msg::Append(..) | Msg::Loaded(_) | Msg::LoadFailed(..) | Msg::Search { .. } => {}
+                Msg::Playback(state) => {
+                    self.poll_pending = false;
+                    self.apply_playback(state);
+                }
+                Msg::PlaybackFailed(e) => {
+                    // El sondeo se repite solo: un fallo suelto no merece un aviso.
+                    self.poll_pending = false;
+                    if e.starts_with(auth::EXPIRED) {
+                        self.handle_error(e);
+                    }
+                }
+                Msg::Saved(list) => self.saved.extend(list),
+                Msg::SavedFailed(uris) => uris.iter().for_each(|u| {
+                    self.asked_saved.remove(u);
+                }),
+                Msg::PlayFallback(uri, err) => {
+                    if err.starts_with(auth::EXPIRED) {
+                        self.handle_error(err);
+                    } else if let (Some(s), true, false) = (&self.soloist, self.soloist_ready(), uri.contains(":collection")) {
+                        s.send(SoloistCommand::Activate);
+                        s.send(SoloistCommand::Play(Some(uri)));
+                    } else if err.contains("404") {
+                        self.notify("El reproductor de este PC no está listo. Míralo en Ajustes.", true);
+                    } else {
+                        self.notify(err, true);
+                    }
+                }
+                Msg::Devices(d) => self.devices = Some(d),
+                Msg::Queue(q) => {
+                    if !self.soloist_in_control() {
+                        self.previous.clear();
+                        self.set_queue(q.iter().map(track_entity).collect());
+                    }
+                }
+                Msg::PlaylistCreated(p) => {
+                    self.load_library();
+                    self.navigate(View::Playlist(p.id));
+                    self.notify(format!("Playlist «{}» creada", p.name), false);
+                }
+                Msg::LibraryChanged(text) => {
+                    self.load_library();
+                    self.notify(text, false);
+                }
+                Msg::ContentChanged(text) => {
+                    self.load_library();
+                    if matches!(self.view, View::Playlist(_)) {
+                        self.load_view();
+                    }
+                    let failed = text.starts_with("HTTP") || text.starts_with("Error");
+                    self.notify(text, failed);
+                }
+                Msg::SoloistDownloaded(r) => self.finish_update(r),
+                Msg::Error(e) => self.handle_error(e),
+                Msg::Info(text) => {
+                    if !text.is_empty() {
+                        self.notify(text, false);
+                    }
+                }
+            }
+        }
+        while let Some(e) = self.sol_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.handle_soloist(e);
+        }
+        for k in self.media.as_ref().map(|m| m.poll()).unwrap_or_default() {
+            self.media_key(k);
+        }
+    }
+
+    fn apply_playback(&mut self, state: Option<api::PlaybackState>) {
+        // Si Soloist manda, sus eventos tienen prioridad sobre el sondeo.
+        if self.soloist_in_control() {
+            return;
+        }
+        let Some(s) = state else {
+            self.now.set_playing(false);
+            self.now.device.clear();
+            return;
+        };
+        if let Some(t) = s.item {
+            let changed = self.now.uri != t.uri;
+            if changed && self.sleep == Some(Sleep::EndOfTrack) && !self.now.uri.is_empty() {
+                self.sleep = None;
+                self.spawn(|api| match api.pause() {
+                    Ok(()) => Msg::Info("Temporizador: música en pausa".into()),
+                    Err(e) => Self::err(e),
+                });
+            }
+            self.fonts_for(&t);
+            self.now.cover = t.cover(64);
+            self.now.cover_large = t.cover(300);
+            self.now.artists = api::artist_names(&t.artists);
+            self.now.artist_links = t.artists.into_iter().map(|a| (a.name, a.uri)).collect();
+            self.now.duration_ms = t.duration_ms;
+            self.now.uri = t.uri;
+            self.now.title = t.name;
+            if let Some(album) = t.album {
+                self.now.album = album.name;
+                self.now.album_uri = album.uri;
+            }
+            if changed && self.show_queue {
+                self.refresh_queue();
+            }
+        }
+        let context = s.context.map(|c| c.uri).unwrap_or_default();
+        if context != self.now.context_uri {
+            self.now.context_name.clear();
+            self.now.context_uri = context;
+        }
+        self.now.playing = s.is_playing;
+        self.now.set_position(s.progress_ms.unwrap_or(0));
+        self.now.shuffle = s.shuffle_state;
+        self.now.repeat = Repeat::from_str(&s.repeat_state);
+        self.now.quality.clear();
+        if let Some(d) = s.device {
+            if self.volume_drag.is_none() {
+                self.now.volume = d.volume_percent.unwrap_or(self.now.volume);
+            }
+            self.now.device = d.name;
+        }
+    }
+
+    /// Pregunta a Spotify qué canciones visibles están en la biblioteca (de 40 en 40).
+    fn ask_saved(&mut self) {
+        if self.api.is_none() || self.last_saved_ask.elapsed() < Duration::from_millis(400) {
+            return;
+        }
+        if !self.now.uri.is_empty() {
+            self.want_saved.borrow_mut().insert(self.now.uri.clone());
+        }
+        let batch: Vec<String> = self
+            .want_saved
+            .borrow_mut()
+            .drain()
+            .filter(|u| !self.saved.contains_key(u) && !self.asked_saved.contains(u) && !u.starts_with("spotify:local:"))
+            .take(40)
+            .collect();
+        if batch.is_empty() {
+            return;
+        }
+        self.last_saved_ask = Instant::now();
+        self.asked_saved.extend(batch.iter().cloned());
+        self.spawn(move |api| match api.are_saved(&batch) {
+            Ok(v) => Msg::Saved(batch.into_iter().zip(v).collect()),
+            Err(_) => Msg::SavedFailed(batch),
+        });
+    }
+
+    fn tick(&mut self) {
+        // Sondeo de la Web API solo cuando NO controlamos vía Soloist (modo mando).
+        if self.user.is_some() && !self.soloist_in_control() && !self.poll_pending {
+            let interval = if self.now.playing { 3 } else { 8 };
+            if self.last_poll.elapsed() >= Duration::from_secs(interval) {
+                self.last_poll = Instant::now();
+                self.poll_pending = true;
+                self.spawn(|api| match api.playback() {
+                    Ok(s) => Msg::Playback(s),
+                    Err(e) => Msg::PlaybackFailed(e.to_string()),
+                });
+            }
+        }
+        // Sesión guardada pero sin red al arrancar: seguimos intentándolo.
+        if self.api.is_some() && self.user.is_none() && self.last_profile.elapsed() > Duration::from_secs(15) {
+            self.load_profile();
+        }
+        self.ask_saved();
+        if self.search_typed.is_some_and(|t| t.elapsed() >= Duration::from_millis(380)) {
+            self.run_search();
+        }
+
+        // ¿Se cerró el proceso de Soloist? El código 10 significa que la versión caducó.
+        if let Some(code) = self.soloist.as_mut().and_then(|s| s.exit_code()) {
+            self.soloist = None;
+            self.sol = SoloistStatus { message: format!("El reproductor se cerró (código {code})"), ..Default::default() };
+            if code == 10 {
+                self.sol.days_left = Some(0);
+                self.sol.message = "Esta versión del reproductor ha caducado".into();
+            }
+        }
+        // Renovación automática antes de que caduque, sin cortar la música.
+        let days = self.sol.days_left.unwrap_or(u32::MAX);
+        let retry_ok = self.update_failed_at.is_none_or(|t| t.elapsed() > Duration::from_secs(3600));
+        if self.config.auto_update_soloist && days <= 14 && retry_ok && !self.updating && !self.now.playing {
+            self.update_soloist();
+        }
+
+        if let Some(Sleep::At(t)) = self.sleep {
+            if Instant::now() >= t {
+                self.sleep = None;
+                if self.now.playing {
+                    self.control(Ctl::TogglePlay);
+                }
+                self.notify("Temporizador: música en pausa", false);
+            }
+        }
+        if let Some(m) = &mut self.media {
+            m.update(&self.now);
+        }
+        if self.toast.as_ref().is_some_and(|t| t.2.elapsed() > Duration::from_secs(5)) {
+            self.toast = None;
+        }
+    }
+
+    pub(crate) fn save_settings(&mut self) {
+        let restart = self.draft.soloist_path != self.config.soloist_path
+            || self.draft.soloist_api_key != self.config.soloist_api_key
+            || self.draft.device_name != self.config.device_name
+            || self.draft.normalization != self.config.normalization;
+        self.draft.recent_searches = self.config.recent_searches.clone();
+        self.config = self.draft.clone();
+        self.config.save();
+        self.notify("Ajustes guardados", false);
+        if restart {
+            if let Ok(mut d) = self.sol_device.lock() {
+                *d = None;
+            }
+            self.start_soloist();
+        }
+    }
+}
+
+/// Filtra y ordena una lista; devuelve los índices originales.
+fn arrange(tracks: &[Track], filter: &str, sort: Sort, desc: bool) -> Vec<usize> {
+    let f = filter.trim().to_lowercase();
+    let album = |t: &Track| t.album.as_ref().map(|a| a.name.to_lowercase()).unwrap_or_default();
+    let mut v: Vec<usize> = (0..tracks.len())
+        .filter(|&i| {
+            let t = &tracks[i];
+            f.is_empty()
+                || t.name.to_lowercase().contains(&f)
+                || t.artists.iter().any(|a| a.name.to_lowercase().contains(&f))
+                || album(t).contains(&f)
+        })
+        .collect();
+    match sort {
+        Sort::Default => {}
+        Sort::Title => v.sort_by_cached_key(|&i| tracks[i].name.to_lowercase()),
+        Sort::Artist => v.sort_by_cached_key(|&i| api::artist_names(&tracks[i].artists).to_lowercase()),
+        Sort::Album => v.sort_by_cached_key(|&i| album(&tracks[i])),
+        Sort::Duration => v.sort_by_key(|&i| tracks[i].duration_ms),
+    }
+    if desc {
+        v.reverse();
+    }
+    v
+}
+
+/// Las descripciones de playlists traen HTML (enlaces y entidades).
+fn plain_text(html: &str) -> String {
+    let mut out = String::new();
+    let mut tag = false;
+    for c in html.chars() {
+        match c {
+            '<' => tag = true,
+            '>' if tag => tag = false,
+            _ if !tag => out.push(c),
+            _ => {}
+        }
+    }
+    for (a, b) in [("&quot;", "\""), ("&#x27;", "'"), ("&#39;", "'"), ("&#x2F;", "/"), ("&lt;", "<"), ("&gt;", ">"), ("&amp;", "&")] {
+        out = out.replace(a, b);
+    }
+    out
+}
+
+impl eframe::App for MicroMusicApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.process_messages();
+        self.tick();
+        crate::views::draw(self, ctx);
+        crate::covers::sweep(ctx);
+
+        // En reposo solo repintamos para el sondeo, así la app casi no consume CPU.
+        let next = if self.now.playing { 500 } else { 1500 };
+        ctx.request_repaint_after(Duration::from_millis(next));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t(name: &str, artist: &str, ms: u64) -> Track {
+        Track {
+            name: name.into(),
+            artists: vec![api::ArtistRef { name: artist.into(), uri: String::new() }],
+            duration_ms: ms,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn filters_and_sorts() {
+        let l = [t("Necio", "Romeo", 3), t("besame", "Isaac", 1), t("Hilito", "Romeo", 2)];
+        assert_eq!(arrange(&l, "", Sort::Default, false), [0, 1, 2]);
+        assert_eq!(arrange(&l, "ROMEO", Sort::Default, false), [0, 2]);
+        assert_eq!(arrange(&l, "", Sort::Title, false), [1, 2, 0]);
+        assert_eq!(arrange(&l, "", Sort::Duration, true), [0, 2, 1]);
+    }
+
+    #[test]
+    fn view_from_uri() {
+        assert_eq!(View::from_uri("spotify:album:abc"), Some(View::Album("abc".into())));
+        assert_eq!(View::from_uri("spotify:track:abc"), None);
+        assert_eq!(View::from_uri(""), None);
+    }
+
+    #[test]
+    fn cleans_descriptions() {
+        assert_eq!(plain_text("A &amp; <a href=\"x\">B</a>"), "A & B");
+    }
+}

@@ -1,0 +1,56 @@
+﻿[package]
+name = "micromusic"
+version = "0.2.0"
+build = "build.rs"
+edition = "2021"
+description = "Reproductor ligero de Spotify escrito en Rust (egui + Web API + Spotify Soloist)"
+license = "MIT"
+
+[dependencies]
+# Interfaz gráfica: egui con el renderer OpenGL (glow).
+# Medido en Windows: glow ~115 MB de working set frente a ~370 MB con wgpu.
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+egui = "0.31"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+
+# Red
+ureq = { version = "2", features = ["json"] }
+tungstenite = "0.24"
+socket2 = "0.5"
+url = "2"
+
+# Datos
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Login OAuth PKCE
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.8"
+open = "5"
+
+# Teclas multimedia y panel de reproducción de Windows
+souvlaki = "0.8"
+raw-window-handle = "0.6"
+
+# Utilidades
+anyhow = "1"
+dirs = "5"
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+# Para probar cambios: compila mucho más rápido que `release` y va casi igual de fluido.
+[profile.rapido]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+opt-level = 2

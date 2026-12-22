@@ -1,0 +1,74 @@
+# MicroMusic
+
+<img src="assets/logo.svg" width="96" alt="Logo de MicroMusic">
+
+Reproductor de Spotify ligero para escritorio, escrito en **Rust** con **egui**.
+Sin Electron: un solo `.exe` pequeño.
+
+> Requiere **Spotify Premium** (lo exigen tanto la Web API como el motor de audio).
+> Lee [docs/INVESTIGACION.md](docs/INVESTIGACION.md) para entender por qué y qué límites hay.
+
+## Qué hace
+
+Biblioteca, búsqueda, playlists (crear, editar, ordenar), podcasts, cola, dispositivos, temporizador,
+teclas multimedia y minirreproductor. La lista completa, con lo que Spotify no permite, está en
+[docs/COMPARATIVA.md](docs/COMPARATIVA.md).
+
+## Cómo funciona por dentro
+
+```
+MicroMusic (Rust + egui)
+ ├── Web API de Spotify  → biblioteca, búsqueda, iniciar reproducción
+ └── soloist.exe (hijo)  → descarga y reproduce el audio; se controla por WebSocket local
+```
+
+| Archivo | Qué hace |
+|---|---|
+| `src/main.rs` | Abre la ventana. |
+| `src/app.rs` | Estado de la app y lógica (qué pasa al pulsar cada cosa). |
+| `src/views.rs` | Dibujo de la interfaz. |
+| `src/api.rs` | Peticiones a la Web API de Spotify. |
+| `src/auth.rs` | Login OAuth con PKCE. |
+| `src/soloist.rs` | Arranca Soloist y habla con él por WebSocket. |
+| `src/updater.rs` | Descarga y actualiza Soloist (comprueba la firma de Spotify). |
+| `src/covers.rs` | Carátulas: reintentos, caché en disco y miniaturas. |
+| `src/media.rs` | Teclas multimedia y panel de Windows. |
+| `src/mdns.rs` | Anuncia el reproductor en la Wi-Fi para emparejarlo. |
+| `src/config.rs` | Guarda ajustes y tokens en `%APPDATA%\MicroMusic`. |
+| `src/themes.rs` | Las 13 paletas de colores y el cálculo de contraste. |
+| `assets/fonts/` | Fuente LT Saeada (licencia libre OFL, incluida en la carpeta). |
+
+## Puesta en marcha
+
+### 1. Compilar
+
+Necesitas [Rust](https://rustup.rs) y, en Windows, *Visual Studio Build Tools* con "Desarrollo de escritorio con C++".
+
+```bash
+cargo run --release
+```
+
+El ejecutable queda en `target/release/micromusic.exe`. Para probar cambios, `cargo run --profile rapido` compila mucho antes.
+
+### 2. Crear tu app de Spotify (una vez)
+
+1. Entra en <https://developer.spotify.com/dashboard> con tu cuenta Premium y pulsa **Create app**.
+2. En *Redirect URIs* añade exactamente: `http://127.0.0.1:8898/callback`
+3. Marca **Web API** y guarda.
+4. Copia el **Client ID** y pégalo en MicroMusic → Ajustes → *Conexión con Spotify*.
+
+### 3. Que suene en el PC (una vez)
+
+1. En el dashboard, abre **Spotify Soloist API Key**, genera tu clave y pégala en Ajustes → *Conexión con Spotify*.
+2. En Ajustes → *Reproductor de este PC*, pulsa **Descargar**.
+3. **Emparejar:** abre Spotify en el móvil (misma Wi-Fi) → icono de dispositivos → elige **MicroMusic**.
+
+A partir de ahí no hay que repetir nada, salvo renovar el acceso con un clic cada 6 meses.
+El reproductor se actualiza solo antes de caducar.
+
+## Limitaciones conocidas (impuestas por Spotify en 2026)
+
+- Las playlists **que no son tuyas** no muestran su lista de canciones, pero se pueden reproducir enteras.
+- No hay Explorar / categorías / novedades / top de un artista (Spotify retiró esos endpoints).
+- Máximo 5 usuarios por app de desarrollador: pensado para uso personal.
+- No funciona con cuentas Free.
