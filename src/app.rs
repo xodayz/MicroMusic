@@ -169,6 +169,7 @@ pub enum Msg {
     /// Falló la comprobación inicial (sin red, por ejemplo): se reintenta.
     ProfileFailed(String),
     Library(Library),
+    LibraryFailed(String),
     Content(u64, Content),
     /// Más canciones para la lista que se está viendo.
     Append(u64, Vec<Track>),
@@ -362,10 +363,13 @@ pub struct MicroMusicApp {
     /// Número de la carga actual; los hilos de cargas anteriores paran al ver que cambió.
     seq: Arc<AtomicU64>,
     pub(crate) loading: bool,
+    loading_since: Instant,
     pub(crate) content: Content,
     home_cache: Option<(Instant, Content)>,
     pub(crate) library: Vec<LibItem>,
     pub(crate) library_loaded: bool,
+    /// La biblioteca no llegó tras insistir.
+    pub(crate) library_error: Option<String>,
     pub(crate) lib_filter: LibFilter,
     pub(crate) lib_query: String,
     pub(crate) top_range: &'static str,
@@ -381,12 +385,14 @@ pub struct MicroMusicApp {
     pub(crate) search: Option<SearchResults>,
     pub(crate) search_more: bool,
     search_done: (String, SearchTab),
+    pub(crate) search_error: Option<String>,
     search_typed: Option<Instant>,
     pub(crate) focus_search: bool,
 
     pub(crate) login_pending: bool,
     pub(crate) session_expired: bool,
     last_profile: Instant,
+    profile_pending: bool,
 
     pub(crate) now: NowPlaying,
     pub(crate) queue: Vec<Entity>,
@@ -459,10 +465,12 @@ impl MicroMusicApp {
             forward: Vec::new(),
             seq: Arc::default(),
             loading: false,
+            loading_since: Instant::now(),
             content: Content::None,
             home_cache: None,
             library: Vec::new(),
             library_loaded: false,
+            library_error: None,
             lib_filter: LibFilter::All,
             lib_query: String::new(),
             top_range: "short_term",
@@ -476,11 +484,13 @@ impl MicroMusicApp {
             search: None,
             search_more: false,
             search_done: (String::new(), SearchTab::All),
+            search_error: None,
             search_typed: None,
             focus_search: false,
             login_pending: false,
             session_expired: false,
             last_profile: Instant::now(),
+            profile_pending: false,
             now: NowPlaying::default(),
             queue: Vec::new(),
             previous: Vec::new(),
@@ -549,6 +559,23 @@ impl MicroMusicApp {
         });
     }
 
+    /// Para lo que se ve en pantalla: insiste ante cortes hasta que llegue, o hasta que se
+    /// cambie de pantalla (`seq` deja de ser la actual).
+    fn spawn_view(&self, seq: u64, f: impl FnOnce(&Api) -> Msg + Send + 'static) {
+        self.spawn_view_stream(seq, move |api, send| send(f(api)));
+    }
+
+    fn spawn_view_stream(&self, seq: u64, f: impl FnOnce(&Api, &dyn Fn(Msg)) + Send + 'static) {
+        let current = self.seq.clone();
+        self.spawn_stream(move |api, send| f(&api.patient(move || current.load(Ordering::Relaxed) == seq), send));
+    }
+
+    /// ¿Lleva tanto cargando que conviene avisar de que seguimos en ello?
+    pub(crate) fn is_slow(&self) -> bool {
+        let slow = |t: Instant| t.elapsed() > Duration::from_secs(8);
+        (self.loading && slow(self.loading_since)) || (self.profile_pending && slow(self.last_profile))
+    }
+
     fn err(e: anyhow::Error) -> Msg {
         Msg::Error(e.to_string())
     }
@@ -587,9 +614,10 @@ impl MicroMusicApp {
     // ── Sesión ──
 
     fn load_profile(&mut self) {
-        self.last_profile = Instant::now();
         let Some(api) = self.api.clone() else { return };
-        self.spawn(move |a| match a.me() {
+        self.last_profile = Instant::now();
+        self.profile_pending = true;
+        self.spawn(move |a| match a.patient(|| true).me() {
             Ok(user) => Msg::LoggedIn(api, user),
             Err(e) => Msg::ProfileFailed(e.to_string()),
         });
@@ -636,6 +664,9 @@ impl MicroMusicApp {
         self.user = None;
         self.library.clear();
         self.library_loaded = false;
+        self.library_error = None;
+        self.profile_pending = false;
+        self.search_error = None;
         self.home_cache = None;
         self.saved.clear();
         self.asked_saved.clear();
@@ -658,8 +689,10 @@ impl MicroMusicApp {
         }
     }
 
-    pub(crate) fn load_library(&self) {
+    pub(crate) fn load_library(&mut self) {
+        self.library_error = None;
         self.spawn(|api| {
+            let api = &api.patient(|| true);
             // En paralelo: son cuatro listas independientes.
             let r = std::thread::scope(|s| {
                 let p = s.spawn(|| api.my_playlists());
@@ -676,7 +709,7 @@ impl MicroMusicApp {
             });
             match r {
                 Ok(l) => Msg::Library(l),
-                Err(e) => Self::err(e),
+                Err(e) => Msg::LibraryFailed(e.to_string()),
             }
         });
     }
@@ -732,6 +765,7 @@ impl MicroMusicApp {
         }
         self.library = items;
         self.library_loaded = true;
+        self.library_error = None;
     }
 
     // ── Soloist ──
@@ -948,6 +982,20 @@ impl MicroMusicApp {
         self.load_view();
     }
 
+    /// Botón "Recargar" de la pantalla de error.
+    pub(crate) fn reload(&mut self) {
+        self.content = Content::None;
+        self.library_error = None;
+        if self.user.is_some() {
+            if !self.library_loaded {
+                self.load_library();
+            }
+        } else if !self.profile_pending {
+            self.load_profile();
+        }
+        self.load_view();
+    }
+
     pub(crate) fn load_view(&mut self) {
         let seq = self.next_seq();
         if self.api.is_none() {
@@ -955,6 +1003,7 @@ impl MicroMusicApp {
             return;
         }
         self.loading = true;
+        self.loading_since = Instant::now();
         match self.view.clone() {
             View::Home => {
                 if let Some((at, c)) = &self.home_cache {
@@ -964,22 +1013,23 @@ impl MicroMusicApp {
                         return;
                     }
                 }
-                self.spawn(move |api| match api.recently_played() {
-                    // Sin el permiso nuevo, "lo más escuchado" falla: mostramos el resto.
-                    Ok(recent) => Msg::Content(
-                        seq,
-                        Content::Home {
-                            recent,
-                            top_tracks: api.top_tracks("short_term").unwrap_or_default(),
-                            top_artists: api.top_artists("short_term").unwrap_or_default(),
-                        },
-                    ),
-                    Err(e) => Msg::LoadFailed(seq, e.to_string()),
+                self.spawn_view(seq, move |api| {
+                    // Las tres listas a la vez. Sin el permiso nuevo, "lo más escuchado" falla:
+                    // mostramos el resto.
+                    let (recent, top_tracks, top_artists) = std::thread::scope(|s| {
+                        let t = s.spawn(|| api.top_tracks("short_term").unwrap_or_default());
+                        let a = s.spawn(|| api.top_artists("short_term").unwrap_or_default());
+                        (api.recently_played(), t.join().unwrap_or_default(), a.join().unwrap_or_default())
+                    });
+                    match recent {
+                        Ok(recent) => Msg::Content(seq, Content::Home { recent, top_tracks, top_artists }),
+                        Err(e) => Msg::LoadFailed(seq, e.to_string()),
+                    }
                 })
             }
             View::Top => {
                 let range = self.top_range;
-                self.spawn(move |api| match api.top_tracks(range) {
+                self.spawn_view(seq, move |api| match api.top_tracks(range) {
                     Ok(tracks) => Msg::Content(
                         seq,
                         Content::Tracks(TrackList {
@@ -1001,7 +1051,7 @@ impl MicroMusicApp {
                 };
                 self.stream_list(seq, list, |api, f| api.liked_tracks(f));
             }
-            View::Episodes => self.spawn(move |api| match api.saved_episodes() {
+            View::Episodes => self.spawn_view(seq, move |api| match api.saved_episodes() {
                 Ok(tracks) => Msg::Content(
                     seq,
                     Content::Tracks(TrackList {
@@ -1017,7 +1067,7 @@ impl MicroMusicApp {
             View::Playlist(id) => {
                 let me = self.user_id().to_owned();
                 let current = self.seq.clone();
-                self.spawn_stream(move |api, send| {
+                self.spawn_view_stream(seq, move |api, send| {
                     let meta = match api.playlist(&id) {
                         Ok(m) => m,
                         Err(e) => return send(Msg::LoadFailed(seq, e.to_string())),
@@ -1057,12 +1107,12 @@ impl MicroMusicApp {
                             );
                             send(Msg::Content(seq, Content::Tracks(list)));
                         }
-                        Err(e) => send(Msg::Error(e.to_string())),
+                        Err(e) => return send(Msg::LoadFailed(seq, e.to_string())),
                     }
                     send(Msg::Loaded(seq));
                 })
             }
-            View::Album(id) => self.spawn(move |api| match api.album(&id) {
+            View::Album(id) => self.spawn_view(seq, move |api| match api.album(&id) {
                 Ok((album, tracks)) => {
                     let year: String = album.release_date.as_deref().unwrap_or("").chars().take(4).collect();
                     let minutes = tracks.iter().map(|t| t.duration_ms).sum::<u64>() / 60_000;
@@ -1089,7 +1139,7 @@ impl MicroMusicApp {
                 }
                 Err(e) => Msg::LoadFailed(seq, e.to_string()),
             }),
-            View::Artist(id) => self.spawn(move |api| {
+            View::Artist(id) => self.spawn_view(seq, move |api| {
                 let artist = match api.artist(&id) {
                     Ok(a) => a,
                     Err(e) => return Msg::LoadFailed(seq, e.to_string()),
@@ -1102,7 +1152,7 @@ impl MicroMusicApp {
             }),
             View::Show(id) => {
                 let current = self.seq.clone();
-                self.spawn_stream(move |api, send| {
+                self.spawn_view_stream(seq, move |api, send| {
                     let show = match api.show(&id) {
                         Ok(s) => s,
                         Err(e) => return send(Msg::LoadFailed(seq, e.to_string())),
@@ -1124,13 +1174,21 @@ impl MicroMusicApp {
                         send(Msg::Append(seq, t));
                         current.load(Ordering::Relaxed) == seq
                     });
-                    if let Err(e) = r {
-                        send(Msg::Error(e.to_string()));
-                    }
-                    send(Msg::Loaded(seq));
+                    send(match r {
+                        Ok(()) => Msg::Loaded(seq),
+                        Err(e) => Msg::LoadFailed(seq, e.to_string()),
+                    });
                 })
             }
-            View::Search | View::Library | View::Settings => self.loading = false,
+            View::Search => {
+                self.loading = false;
+                // Al volver a una búsqueda que no llegó a terminar, se repite.
+                if self.search.is_none() {
+                    self.search_done.0.clear();
+                    self.run_search();
+                }
+            }
+            View::Library | View::Settings => self.loading = false,
         }
     }
 
@@ -1142,7 +1200,7 @@ impl MicroMusicApp {
         load: impl FnOnce(&Api, &mut dyn FnMut(Vec<Track>, Option<u32>) -> bool) -> anyhow::Result<()> + Send + 'static,
     ) {
         let current = self.seq.clone();
-        self.spawn_stream(move |api, send| {
+        self.spawn_view_stream(seq, move |api, send| {
             let mut head = Some(list);
             let r = load(api, &mut |tracks, total| {
                 if let Some(mut l) = head.take() {
@@ -1187,6 +1245,7 @@ impl MicroMusicApp {
         let q = self.search_query.trim().to_owned();
         if q.is_empty() {
             self.search = None;
+            self.search_error = None;
             self.search_done.0.clear();
             return;
         }
@@ -1218,8 +1277,14 @@ impl MicroMusicApp {
         }
         let seq = self.next_seq();
         self.loading = true;
+        self.loading_since = Instant::now();
+        self.search_error = None;
+        if offset == 0 {
+            self.search = None;
+            self.search_more = false;
+        }
         let (q, types) = (self.search_done.0.clone(), self.search_tab.types());
-        self.spawn(move |api| match api.search(&q, types, offset) {
+        self.spawn_view(seq, move |api| match api.search(&q, types, offset) {
             Ok(results) => Msg::Search { seq, results, append: offset > 0 },
             Err(e) => Msg::LoadFailed(seq, e.to_string()),
         });
@@ -1629,12 +1694,16 @@ impl MicroMusicApp {
                 Msg::LoggedIn(api, user) => {
                     self.login_pending = false;
                     self.session_expired = false;
+                    self.profile_pending = false;
                     self.api = Some(api);
                     self.user = Some(user);
                     if self.setup.is_some() {
                         self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     }
                     self.home_cache = None;
+                    if matches!(self.content, Content::Failed(_)) {
+                        self.content = Content::None;
+                    }
                     self.load_library();
                     self.load_view();
                 }
@@ -1646,13 +1715,29 @@ impl MicroMusicApp {
                 }
                 Msg::ProfileFailed(e) => {
                     // Sin conexión no se pierde la sesión: `tick` lo reintenta.
+                    self.profile_pending = false;
+                    self.last_profile = Instant::now();
                     if e.starts_with(auth::EXPIRED) {
                         self.handle_error(e);
-                    } else {
-                        self.notify("Sin conexión con Spotify. Reintentando…", true);
+                    } else if self.api.is_some() && self.user.is_none() {
+                        let e = friendly(&e);
+                        if matches!(self.content, Content::None) && !self.loading {
+                            self.content = Content::Failed(e.clone());
+                        }
+                        self.library_error = Some(e);
                     }
                 }
-                Msg::Library(l) => self.set_library(l),
+                Msg::Library(l) if self.api.is_some() => self.set_library(l),
+                Msg::Library(_) => {}
+                Msg::LibraryFailed(e) => {
+                    if e.starts_with(auth::EXPIRED) {
+                        self.handle_error(e);
+                    } else if self.library_loaded {
+                        self.notify(friendly(&e), true);
+                    } else if self.api.is_some() {
+                        self.library_error = Some(friendly(&e));
+                    }
+                }
                 Msg::Content(seq, c) if self.is_current(seq) => {
                     match &c {
                         Content::Tracks(l) => {
@@ -1688,14 +1773,20 @@ impl MicroMusicApp {
                     self.loading = false;
                     if e.starts_with(auth::EXPIRED) {
                         self.handle_error(e);
-                    } else if matches!(self.content, Content::None) && self.view != View::Search {
-                        self.content = Content::Failed(if e.contains("client scope") {
-                            "Esta pantalla necesita un permiso nuevo. Pulsa «Renovar acceso» arriba.".into()
-                        } else {
-                            e
-                        });
-                    } else {
+                        continue;
+                    }
+                    let e = friendly(&e);
+                    let empty = match &self.content {
+                        Content::Tracks(l) => l.tracks.is_empty(),
+                        c => matches!(c, Content::None),
+                    };
+                    if self.view == View::Search && self.search.is_none() {
                         self.search_done.0.clear();
+                        self.search_error = Some(e);
+                    } else if self.view != View::Search && empty {
+                        self.content = Content::Failed(e);
+                    } else {
+                        // Ya hay algo en pantalla: se conserva y solo se avisa.
                         self.notify(e, true);
                     }
                 }
@@ -1866,7 +1957,7 @@ impl MicroMusicApp {
             }
         }
         // Sesión guardada pero sin red al arrancar: seguimos intentándolo.
-        if self.api.is_some() && self.user.is_none() && self.last_profile.elapsed() > Duration::from_secs(15) {
+        if self.api.is_some() && self.user.is_none() && !self.profile_pending && self.last_profile.elapsed() > Duration::from_secs(15) {
             self.load_profile();
         }
         self.ask_saved();
@@ -1952,6 +2043,21 @@ fn arrange(tracks: &[Track], filter: &str, sort: Sort, desc: bool) -> Vec<usize>
 }
 
 /// Las descripciones de playlists traen HTML (enlaces y entidades).
+/// Explica un fallo de carga sin tecnicismos.
+fn friendly(e: &str) -> String {
+    if e.contains("client scope") {
+        "Esta pantalla necesita un permiso nuevo. Pulsa «Renovar acceso» arriba.".into()
+    } else if e.starts_with("Error de red") {
+        "No hay respuesta de Spotify. Comprueba tu conexión a internet y vuelve a intentarlo.".into()
+    } else if e.starts_with("HTTP 5") {
+        "Spotify tiene problemas ahora mismo. Prueba en un rato.".into()
+    } else if e.starts_with("HTTP 404") {
+        "Esto ya no está disponible en Spotify.".into()
+    } else {
+        e.to_owned()
+    }
+}
+
 fn plain_text(html: &str) -> String {
     let mut out = String::new();
     let mut tag = false;

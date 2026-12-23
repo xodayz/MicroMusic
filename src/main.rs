@@ -23,6 +23,7 @@ mod covers;
 mod mdns;
 mod media;
 mod setup;
+mod skeleton;
 mod soloist;
 mod themes;
 mod updater;

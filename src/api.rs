@@ -12,10 +12,15 @@ use anyhow::{anyhow, Result};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::Value;
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const BASE: &str = "https://api.spotify.com/v1";
+/// Espera máxima de una petición suelta y de cada intento de una carga con paciencia.
+const TIMEOUT: Duration = Duration::from_secs(20);
+const TRY_TIMEOUT: Duration = Duration::from_secs(12);
+/// Cuánto se insiste con una petición antes de darla por perdida.
+const PATIENCE: Duration = Duration::from_secs(30);
 
 // ───────────────────────────── Modelos ─────────────────────────────
 
@@ -233,10 +238,35 @@ pub fn artist_names(artists: &[ArtistRef]) -> String {
 
 // ───────────────────────────── Cliente ─────────────────────────────
 
+/// Fallo pasajero (red cortada, Spotify caído o saturado): merece la pena repetir.
+#[derive(Debug)]
+struct Transient {
+    msg: String,
+    /// Segundos que pide esperar Spotify.
+    wait: Option<u64>,
+}
+
+impl std::fmt::Display for Transient {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+impl std::error::Error for Transient {}
+
+fn transient(msg: String) -> anyhow::Error {
+    Transient { msg, wait: None }.into()
+}
+
+type KeepGoing = Arc<dyn Fn() -> bool + Send + Sync>;
+
+#[derive(Clone)]
 pub struct Api {
     agent: ureq::Agent,
     client_id: String,
-    tokens: Mutex<Tokens>,
+    tokens: Arc<Mutex<Tokens>>,
+    base: String,
+    /// Si está, las lecturas se repiten ante fallos pasajeros mientras devuelva `true`.
+    keep: Option<KeepGoing>,
 }
 
 enum Method {
@@ -249,10 +279,21 @@ enum Method {
 impl Api {
     pub fn new(client_id: String, tokens: Tokens) -> Self {
         let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(20))
+            .timeout(TIMEOUT)
             .user_agent("MicroMusic/0.2")
             .build();
-        Self { agent, client_id, tokens: Mutex::new(tokens) }
+        #[allow(unused_mut)]
+        let mut base = BASE.to_owned();
+        #[cfg(feature = "pruebas")]
+        if let Ok(b) = std::env::var("MICROMUSIC_API") {
+            base = b;
+        }
+        Self { agent, client_id, tokens: Arc::new(Mutex::new(tokens)), base, keep: None }
+    }
+
+    /// Copia que insiste ante fallos pasajeros, mientras `keep` diga que el resultado aún interesa.
+    pub fn patient(&self, keep: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self { keep: Some(Arc::new(keep)), ..self.clone() }
     }
 
     pub fn renewal_reason(&self) -> Option<String> {
@@ -263,7 +304,11 @@ impl Api {
     fn token(&self, force_refresh: bool) -> Result<String> {
         let mut t = self.tokens.lock().map_err(|_| anyhow!("lock"))?;
         if force_refresh || now_secs() >= t.expires_at {
-            *t = auth::refresh(&self.agent, &self.client_id, &t)?;
+            *t = auth::refresh(&self.agent, &self.client_id, &t).map_err(|e| {
+                let s = e.to_string();
+                let passing = ["Error de red", "HTTP 5", "HTTP 429"].iter().any(|p| s.starts_with(p));
+                if passing { transient(s) } else { e }
+            })?;
         }
         Ok(t.access_token.clone())
     }
@@ -274,8 +319,9 @@ impl Api {
         path: &str,
         query: &[(&str, &str)],
         body: Option<&Value>,
+        timeout: Duration,
     ) -> Result<Option<ureq::Response>> {
-        let url = if path.starts_with("http") { path.to_owned() } else { format!("{BASE}{path}") };
+        let url = if path.starts_with("http") { path.to_owned() } else { format!("{}{path}", self.base) };
         let mut retried = false;
         let mut waited = false;
         loop {
@@ -289,6 +335,7 @@ impl Api {
             let mut req = self
                 .agent
                 .request(verb, &url)
+                .timeout(timeout)
                 .set("Authorization", &format!("Bearer {token}"));
             for (k, v) in query {
                 req = req.query(k, v);
@@ -314,7 +361,8 @@ impl Api {
                         std::thread::sleep(Duration::from_secs(s + 1));
                         continue;
                     }
-                    return Err(anyhow!("Spotify limitó las peticiones; reintenta en {wait} s"));
+                    let msg = format!("Spotify limitó las peticiones; reintenta en {wait} s");
+                    return Err(Transient { msg, wait: wait.parse().ok() }.into());
                 }
                 Err(ureq::Error::Status(code, resp)) => {
                     let body = resp.into_string().unwrap_or_default();
@@ -322,22 +370,51 @@ impl Api {
                         .ok()
                         .and_then(|v| v["error"]["message"].as_str().map(str::to_owned))
                         .unwrap_or(body);
-                    return Err(anyhow!("HTTP {code}: {msg}"));
+                    let msg = format!("HTTP {code}: {msg}");
+                    return Err(if code >= 500 || code == 408 { transient(msg) } else { anyhow!(msg) });
                 }
-                Err(e) => return Err(anyhow!("Error de red: {e}")),
+                Err(e) => return Err(transient(format!("Error de red: {e}"))),
             }
         }
     }
 
-    fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T> {
+    fn try_get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)], timeout: Duration) -> Result<T> {
         let resp = self
-            .request(&Method::Get, path, query, None)?
+            .request(&Method::Get, path, query, None, timeout)?
             .ok_or_else(|| anyhow!("Respuesta vacía"))?;
-        Ok(resp.into_json()?)
+        // Primero entera y luego se interpreta: así se distingue un corte de un formato inesperado.
+        let body = resp.into_string().map_err(|e| transient(format!("Error de red: {e}")))?;
+        Ok(serde_json::from_str(&body)?)
+    }
+
+    fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T> {
+        let Some(keep) = &self.keep else { return self.try_get(path, query, TIMEOUT) };
+        let start = Instant::now();
+        let mut pause = Duration::from_millis(500);
+        loop {
+            let left = PATIENCE.saturating_sub(start.elapsed()).max(Duration::from_secs(3));
+            let e = match self.try_get(path, query, left.min(TRY_TIMEOUT)) {
+                Ok(v) => return Ok(v),
+                Err(e) => e,
+            };
+            let Some(t) = e.downcast_ref::<Transient>() else { return Err(e) };
+            let wait = t.wait.map_or(pause, |s| Duration::from_secs(s.saturating_add(1)));
+            if start.elapsed().saturating_add(wait) > PATIENCE {
+                return Err(e);
+            }
+            let until = Instant::now() + wait;
+            while Instant::now() < until {
+                if !keep() {
+                    return Err(e);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            pause = (pause * 2).min(Duration::from_secs(5));
+        }
     }
 
     fn send(&self, method: Method, path: &str, query: &[(&str, &str)], body: Option<Value>) -> Result<()> {
-        self.request(&method, path, query, body.as_ref())?;
+        self.request(&method, path, query, body.as_ref(), TIMEOUT)?;
         Ok(())
     }
 
@@ -505,7 +582,7 @@ impl Api {
     pub fn create_playlist(&self, name: &str, description: &str, public: bool) -> Result<Playlist> {
         let body = serde_json::json!({ "name": name, "description": description, "public": public });
         let resp = self
-            .request(&Method::Post, "/me/playlists", &[], Some(&body))?
+            .request(&Method::Post, "/me/playlists", &[], Some(&body), TIMEOUT)?
             .ok_or_else(|| anyhow!("Respuesta vacía"))?;
         Ok(resp.into_json()?)
     }
@@ -622,7 +699,7 @@ impl Api {
     }
 
     pub fn playback(&self) -> Result<Option<PlaybackState>> {
-        match self.request(&Method::Get, "/me/player", &[("additional_types", "track,episode")], None)? {
+        match self.request(&Method::Get, "/me/player", &[("additional_types", "track,episode")], None, TIMEOUT)? {
             Some(resp) => {
                 let mut s: PlaybackState = resp.into_json()?;
                 s.item = s.item.map(|t| if t.is_episode() { t.with_show(None) } else { t });
@@ -706,5 +783,68 @@ impl Api {
     pub fn transfer(&self, device_id: &str, play: bool) -> Result<()> {
         let body = serde_json::json!({ "device_ids": [device_id], "play": play });
         self.send(Method::Put, "/me/player", &[], Some(body))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Servidor que contesta con cada respuesta por orden (la última se repite).
+    fn server(answers: Vec<&'static str>) -> (Api, Arc<AtomicUsize>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let count = hits.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let mut s = s.unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut line = String::new();
+                while r.read_line(&mut line).unwrap_or(0) > 2 {
+                    line.clear();
+                }
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                let _ = s.write_all(answers[n.min(answers.len() - 1)].as_bytes());
+            }
+        });
+        let mut api = Api::new("x".into(), Tokens { expires_at: u64::MAX, ..Default::default() });
+        api.base = base;
+        (api, hits)
+    }
+
+    const OK: &str = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 11\r\n\r\n{\"id\":\"yo\"}";
+    const CUT: &str = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 11\r\n\r\n{\"id\"";
+    const DOWN: &str = "HTTP/1.1 503 X\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+    const GONE: &str = "HTTP/1.1 404 X\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+    const BUSY: &str = "HTTP/1.1 429 X\r\nRetry-After: 3600\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+
+    #[test]
+    fn insists_on_passing_failures() {
+        // Caído, respuesta cortada a medias, conexión cerrada sin contestar y por fin bien.
+        let (api, hits) = server(vec![DOWN, CUT, "", OK]);
+        assert_eq!(api.patient(|| true).me().unwrap().id, "yo");
+        assert!(hits.load(Ordering::SeqCst) >= 4);
+    }
+
+    #[test]
+    fn does_not_insist_when_useless() {
+        for (answer, text) in [(GONE, "HTTP 404"), (BUSY, "3600")] {
+            let (api, hits) = server(vec![answer]);
+            assert!(api.patient(|| true).me().unwrap_err().to_string().contains(text));
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn stops_when_nobody_waits() {
+        let (api, hits) = server(vec![DOWN]);
+        assert!(api.patient(|| false).me().is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        // Sin paciencia (sondeos, controles) solo se intenta una vez.
+        assert!(api.me().is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 }

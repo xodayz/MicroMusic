@@ -9,6 +9,7 @@ use crate::api::{self, AlbumRef, Artist, Show, Track};
 use crate::app::{
     Content, Ctl, Dialog, LibFilter, LibItem, ListKind, MicroMusicApp, PlayReq, Repeat, SearchTab, Sleep, Sort, View,
 };
+use crate::skeleton;
 use crate::themes::{self, th, DANGER};
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
@@ -258,7 +259,7 @@ fn cover(ui: &Ui, rect: Rect, url: Option<&str>, radius: f32, fallback: char) {
 
 // ───────────────────────────── Utilidades de dibujo ─────────────────────────────
 
-fn icon_font(size: f32) -> FontId {
+pub(crate) fn icon_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("icons".into()))
 }
 pub(crate) fn bold(text: impl Into<String>, size: f32) -> RichText {
@@ -376,7 +377,7 @@ fn thin_slider(ui: &mut Ui, id: &str, rect: Rect, frac: f32) -> (Option<f32>, Op
     (if resp.dragged() || resp.is_pointer_button_down_on() { Some(f) } else { None }, done)
 }
 
-fn section(ui: &mut Ui, title: &str) {
+pub(crate) fn section(ui: &mut Ui, title: &str) {
     ui.add_space(14.0);
     ui.label(bold(title, 20.0));
     ui.add_space(2.0);
@@ -410,7 +411,7 @@ fn web_url(uri: &str) -> String {
 
 // ───────────────────────────── Tarjetas ─────────────────────────────
 
-const CARD: f32 = 150.0;
+pub(crate) const CARD: f32 = 150.0;
 
 struct Card<'a> {
     title: &'a str,
@@ -538,7 +539,7 @@ fn shelf(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
 
 // ───────────────────────────── Filas de canciones ─────────────────────────────
 
-const ROW_H: f32 = 52.0;
+pub(crate) const ROW_H: f32 = 52.0;
 
 #[derive(Clone, Copy)]
 struct RowOpts {
@@ -551,16 +552,16 @@ struct RowOpts {
 }
 
 /// (x del texto, ancho del título, x del álbum)
-fn columns(rect: Rect, o: RowOpts) -> (f32, f32, f32) {
-    let x = rect.left() + if o.show_cover { 98.0 } else { 48.0 };
-    let album_w = if o.show_album { rect.width() * 0.30 } else { 0.0 };
+pub(crate) fn columns(rect: Rect, show_cover: bool, show_album: bool) -> (f32, f32, f32) {
+    let x = rect.left() + if show_cover { 98.0 } else { 48.0 };
+    let album_w = if show_album { rect.width() * 0.30 } else { 0.0 };
     let album_x = rect.right() - 128.0 - album_w;
     (x, album_x - x - 16.0, album_x)
 }
 
 fn track_header(app: &mut MicroMusicApp, ui: &mut Ui, o: RowOpts) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
-    let (x, _, album_x) = columns(rect, o);
+    let (x, _, album_x) = columns(rect, o.show_cover, o.show_album);
     let mut head = |ui: &mut Ui, left: f32, label: &str, sort: Sort| {
         let on = app.sort == sort;
         let arrow = if !on || sort == Sort::Default { "" } else if app.sort_desc { " ▼" } else { " ▲" };
@@ -596,7 +597,7 @@ fn track_row(app: &MicroMusicApp, ui: &mut Ui, pos: usize, t: &Track, o: RowOpts
     if hovered {
         ui.painter().rect_filled(rect, 6.0, th().hover);
     }
-    let (x, title_w, album_x) = columns(rect, o);
+    let (x, title_w, album_x) = columns(rect, o.show_cover, o.show_album);
 
     // Arrastrar: reordenar en tu playlist o soltar sobre una playlist de la barra lateral.
     if !t.is_local {
@@ -880,11 +881,14 @@ fn apply(app: &mut MicroMusicApp, ctx: &egui::Context, action: Action) {
         }
         Action::TopRange(r) => {
             app.top_range = r;
+            // Se queda la cabecera y las filas pasan a ser siluetas.
+            if let Content::Tracks(l) = &mut app.content {
+                l.tracks.clear();
+            }
             app.load_view();
         }
         Action::Reload => {
-            app.content = Content::None;
-            app.load_view();
+            app.reload();
         }
         Action::StartSoloist => app.start_soloist(),
         Action::StopSoloist => app.stop_soloist(),
@@ -1101,7 +1105,19 @@ fn sidebar(app: &mut MicroMusicApp, ctx: &egui::Context, actions: &mut Actions) 
             ui.add(egui::TextEdit::singleline(&mut app.lib_query).hint_text("Filtrar biblioteca").desired_width(f32::INFINITY).margin(vec2(8.0, 5.0)));
             ui.add_space(2.0);
             if !app.library_loaded {
-                ui.label(muted("Cargando…"));
+                match &app.library_error {
+                    None => skeleton::sidebar(ui),
+                    // En la propia pantalla de biblioteca ya sale el error grande.
+                    Some(_) if app.view == View::Library => {}
+                    Some(_) => {
+                        ui.add_space(6.0);
+                        ui.label(muted("No se pudo cargar tu biblioteca."));
+                        if ui.button("Recargar").clicked() {
+                            actions.push(Action::Reload);
+                        }
+                    }
+                }
+                return;
             }
             let items = lib_items(app);
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -1171,9 +1187,9 @@ fn top_bar(app: &MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
         if icon_button(ui, ic::FORWARD, 15.0, dim(app.can_go_forward()), "Adelante").clicked() {
             actions.push(Action::Forward);
         }
-        if app.loading {
+        if app.is_slow() {
             ui.add_space(8.0);
-            ui.add(egui::Spinner::new().size(16.0).color(th().accent));
+            ui.label(muted("Spotify tarda más de lo normal. Seguimos intentándolo…"));
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(10.0);
@@ -1198,7 +1214,7 @@ fn top_bar(app: &MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
                     ui.label(muted("Acepta en el navegador…"));
                 }
                 None if app.api.is_some() => {
-                    ui.label(muted("Conectando…"));
+                    ui.label(muted(if app.library_error.is_some() { "Sin conexión" } else { "Conectando…" }));
                 }
                 None => {}
             }
@@ -1607,17 +1623,9 @@ fn dialog(app: &mut MicroMusicApp, ctx: &egui::Context, actions: &mut Actions) {
 
 fn content_view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
     match &app.content {
-        Content::None => {
-            if !app.loading {
-                ui.label(muted("Conectando con Spotify…"));
-            }
-        }
+        Content::None => skeleton::view(app, ui),
         Content::Failed(e) => {
-            ui.add_space(30.0);
-            ui.label(bold("No se pudo cargar", 20.0));
-            ui.label(muted(e));
-            ui.add_space(8.0);
-            if primary_button(ui, "Reintentar").clicked() {
+            if skeleton::error(ui, e) {
                 actions.push(Action::Reload);
             }
         }
@@ -1772,7 +1780,9 @@ fn tracks_view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
             reorder: owned && app.filter.is_empty() && app.sort == Sort::Default && !app.loading,
         };
         if list.tracks.is_empty() {
-            if !app.loading && list.note.is_none() {
+            if app.loading {
+                skeleton::list_body(ui, o.show_cover, o.show_album);
+            } else if list.note.is_none() {
                 ui.label(muted("Aquí aún no hay nada."));
             }
             return;
@@ -1789,7 +1799,11 @@ fn tracks_view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
                 track_row(app, ui, pos, t, o, actions);
             }
         }
-        ui.add_space((visible.len() - last) as f32 * ROW_H + 20.0);
+        ui.add_space((visible.len() - last) as f32 * ROW_H);
+        if app.loading && app.filter.is_empty() {
+            skeleton::rows(ui, Some(3), o.show_cover, o.show_album);
+        }
+        ui.add_space(20.0);
     });
 }
 
@@ -1876,8 +1890,19 @@ fn library_view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
     ui.label(bold("Tu biblioteca", 28.0));
     lib_chips(app, ui);
     ui.add_space(6.0);
+    if !app.library_loaded {
+        match app.library_error.clone() {
+            None => skeleton::cards(ui, false, app.lib_filter == LibFilter::Artists),
+            Some(e) => {
+                if skeleton::error(ui, &e) {
+                    actions.push(Action::Reload);
+                }
+            }
+        }
+        return;
+    }
     let items = lib_items(app);
-    if items.is_empty() && app.library_loaded {
+    if items.is_empty() {
         ui.label(muted("No hay nada que coincida."));
     }
     let cell = vec2(CARD + 16.0, CARD + 62.0);
@@ -1955,7 +1980,17 @@ fn search_view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
             }
         }
     });
-    let Some(res) = &app.search else { return };
+    let Some(res) = &app.search else {
+        match &app.search_error {
+            None => skeleton::search(ui, app.search_tab),
+            Some(e) => {
+                if skeleton::error(ui, e) {
+                    actions.push(Action::Reload);
+                }
+            }
+        }
+        return;
+    };
     let all = app.search_tab == SearchTab::All;
     let mut any = false;
     ScrollArea::vertical().id_salt(("search", app.search_tab as u8)).auto_shrink([false, false]).drag_to_scroll(false).show(ui, |ui| {
@@ -2021,7 +2056,12 @@ fn search_view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
             ui.add_space(20.0);
             ui.label(muted("Sin resultados. Prueba con otras palabras."));
         }
-        if app.search_more && !app.loading {
+        if app.loading {
+            match app.search_tab {
+                SearchTab::Tracks | SearchTab::Episodes => skeleton::rows(ui, Some(3), true, app.search_tab == SearchTab::Tracks),
+                t => skeleton::cards(ui, true, t == SearchTab::Artists),
+            }
+        } else if app.search_more {
             ui.add_space(10.0);
             if ui.button("Cargar más").clicked() {
                 actions.push(Action::SearchMore);

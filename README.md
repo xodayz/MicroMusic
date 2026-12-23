@@ -35,6 +35,7 @@ MicroMusic (Rust + egui)
 | `src/media.rs` | Teclas multimedia y panel de Windows. |
 | `src/mdns.rs` | Anuncia el reproductor en la Wi-Fi para emparejarlo. |
 | `src/config.rs` | Guarda ajustes y tokens en `%APPDATA%\MicroMusic`. |
+| `src/skeleton.rs` | Siluetas mientras carga y pantalla de error. |
 | `src/setup.rs` | Guía paso a paso de la primera vez. |
 | `instalador/` | Script del instalador de Windows. |
 | `src/themes.rs` | Las 13 paletas de colores y el cálculo de contraste. |
