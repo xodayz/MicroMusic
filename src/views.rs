@@ -7,7 +7,7 @@
 
 use crate::api::{self, AlbumRef, Artist, Show, Track};
 use crate::app::{
-    Content, Ctl, Dialog, LibFilter, LibItem, ListKind, MicroMusicApp, PlayReq, Repeat, SearchTab, Sleep, Sort, View,
+    Content, Ctl, Dialog, LibFilter, LibItem, ListKind, MicroMusicApp, PlayReq, Repeat, SearchTab, Sleep, Sort, Update, View,
 };
 use crate::skeleton;
 use crate::themes::{self, th, DANGER};
@@ -104,6 +104,9 @@ enum Action {
     StopSoloist,
     UpdateSoloist,
     OpenSetup,
+    CheckUpdates,
+    InstallUpdate,
+    ShowUpdate(bool),
     SaveSettings,
     TransferHere,
     Transfer(String, String),
@@ -793,6 +796,9 @@ pub fn draw(app: &mut MicroMusicApp, ctx: &egui::Context) {
                 }
             });
         dialog(app, ctx, &mut actions);
+        if app.show_update && app.dialog.is_none() {
+            update_dialog(&app.update, ctx, &mut actions);
+        }
     }
     toast(app, ctx);
 
@@ -893,6 +899,9 @@ fn apply(app: &mut MicroMusicApp, ctx: &egui::Context, action: Action) {
         Action::StartSoloist => app.start_soloist(),
         Action::StopSoloist => app.stop_soloist(),
         Action::UpdateSoloist => app.update_soloist(),
+        Action::CheckUpdates => app.check_updates(true),
+        Action::InstallUpdate => app.install_update(),
+        Action::ShowUpdate(on) => app.show_update = on,
         Action::OpenSetup => app.setup = Some(crate::setup::Setup::at(0)),
         Action::SaveSettings => app.save_settings(),
         Action::TransferHere => app.transfer_to_soloist(),
@@ -1217,6 +1226,13 @@ fn top_bar(app: &MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
                     ui.label(muted(if app.library_error.is_some() { "Sin conexión" } else { "Conectando…" }));
                 }
                 None => {}
+            }
+            // Recordatorio discreto si se dejó para más tarde.
+            if !app.show_update && !matches!(app.update, Update::None) {
+                ui.add_space(6.0);
+                if primary_button(ui, "Actualizar").on_hover_text("Hay una versión nueva de MicroMusic").clicked() {
+                    actions.push(Action::ShowUpdate(true));
+                }
             }
         });
     });
@@ -1616,6 +1632,62 @@ fn dialog(app: &mut MicroMusicApp, ctx: &egui::Context, actions: &mut Actions) {
     });
     if modal.backdrop_response.clicked() {
         actions.push(Action::CloseDialog);
+    }
+}
+
+/// Aviso de versión nueva: actualizar es un solo clic.
+fn update_dialog(update: &Update, ctx: &egui::Context, actions: &mut Actions) {
+    let (r, progress, error) = match update {
+        Update::None => return,
+        Update::Available(r) => (r, None, None),
+        Update::Downloading(r, p) => (r, Some(p.load(Ordering::Relaxed) as f32 / 1000.0), None),
+        Update::Failed(r, e) => (r, None, Some(e)),
+    };
+    let frame = egui::Frame::popup(&ctx.style()).inner_margin(18);
+    let modal = egui::Modal::new(egui::Id::new("update")).frame(frame).show(ctx, |ui| {
+        ui.set_width(400.0);
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+            logo(ui, rect);
+            ui.add_space(6.0);
+            ui.vertical(|ui| {
+                ui.label(bold("Hay una versión nueva", 20.0));
+                ui.label(muted(format!("MicroMusic {} · tienes la {}", r.version, crate::release::current())));
+            });
+        });
+        ui.add_space(8.0);
+        if let Some(p) = progress {
+            ui.label(if p < 1.0 { "Descargando…" } else { "Instalando…" });
+            ui.add(egui::ProgressBar::new(p).desired_height(8.0).fill(th().accent));
+            ui.label(muted("MicroMusic se cerrará y volverá a abrirse solo."));
+            ctx.request_repaint_after(Duration::from_millis(100));
+            return;
+        }
+        for n in &r.news {
+            ui.horizontal_top(|ui| {
+                ui.label(RichText::new("•").color(th().accent));
+                ui.add(egui::Label::new(n).wrap());
+            });
+        }
+        ui.add_space(6.0);
+        match error {
+            Some(e) => ui.label(RichText::new(e).color(th().playing)),
+            None if crate::release::installed() => ui.label(muted("Tarda unos segundos: la música se para y la app vuelve a abrirse sola. Tu configuración se conserva.")),
+            None => ui.label(muted("Esta copia no se instaló con el instalador: te llevamos a la página de descarga.")),
+        };
+        ui.add_space(8.0);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let label = if error.is_some() { "Reintentar" } else { "Actualizar ahora" };
+            if primary_button(ui, label).clicked() {
+                actions.push(Action::InstallUpdate);
+            }
+            if ui.button("Más tarde").clicked() {
+                actions.push(Action::ShowUpdate(false));
+            }
+        });
+    });
+    if progress.is_none() && modal.should_close() {
+        actions.push(Action::ShowUpdate(false));
     }
 }
 
@@ -2306,8 +2378,75 @@ fn settings_view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
                 }
             });
         });
+        section(ui, "Versión de MicroMusic");
+        ui.horizontal(|ui| {
+            ui.label(format!("Tienes la {}", env!("CARGO_PKG_VERSION")));
+            if ui.add_enabled(!app.checking, egui::Button::new(if app.checking { "Buscando…" } else { "Buscar actualizaciones" })).clicked() {
+                actions.push(Action::CheckUpdates);
+            }
+        });
+        if ui.checkbox(&mut app.config.check_updates, "Avisarme cuando haya una versión nueva").changed() {
+            app.draft.check_updates = app.config.check_updates;
+            app.config.save();
+        }
+
         ui.add_space(16.0);
         ui.label(muted(format!("MicroMusic {} · Contenido servido por Spotify. No es un producto de Spotify.", env!("CARGO_PKG_VERSION"))).size(12.0));
         ui.add_space(20.0);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, PointerButton, RawInput};
+
+    fn frame(ctx: &egui::Context, u: &Update, events: Vec<Event>) -> Vec<Action> {
+        let mut actions = Vec::new();
+        let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1180.0, 760.0)));
+        let _ = ctx.run(RawInput { screen_rect, events, ..Default::default() }, |ctx| update_dialog(u, ctx, &mut actions));
+        actions
+    }
+
+    /// Pulsa en toda la pantalla: cada botón hace lo suyo y solo fuera del cuadro se cierra.
+    #[test]
+    fn update_popup_clicks() {
+        let ctx = egui::Context::default();
+        load_fonts(&ctx);
+        let idle = Update::Available(crate::release::example());
+        let busy = Update::Downloading(crate::release::example(), Default::default());
+        for fast in [false, true] {
+            let (mut install, mut later) = (Vec::new(), Vec::new());
+            for y in (4..760).step_by(12) {
+                for x in (4..1180).step_by(16) {
+                    let pos = pos2(x as f32, y as f32);
+                    let press = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+                    let steps = if fast {
+                        vec![vec![Event::PointerMoved(pos), press(true), press(false)]]
+                    } else {
+                        vec![vec![Event::PointerMoved(pos)], vec![press(true)], vec![press(false)]]
+                    };
+                    let click = |u: &Update| {
+                        let mut a = frame(&ctx, u, vec![Event::PointerGone]);
+                        steps.iter().for_each(|s| a.extend(frame(&ctx, u, s.clone())));
+                        a.extend(frame(&ctx, u, vec![]));
+                        a
+                    };
+                    match click(&idle).as_slice() {
+                        [] => {}
+                        [Action::InstallUpdate] => install.push(pos),
+                        [Action::ShowUpdate(false)] => later.push(pos),
+                        a => panic!("{} acciones en {pos:?}", a.len()),
+                    }
+                    if x % 5 == 0 && y % 5 == 0 {
+                        assert!(click(&busy).is_empty(), "no se puede cerrar mientras descarga");
+                    }
+                }
+            }
+            assert!(install.len() >= 10, "el botón de actualizar no responde (rápido: {fast})");
+            let button = Rect::from_points(&install);
+            assert!(!later.iter().any(|p| button.contains(*p)), "actualizar también cierra (rápido: {fast})");
+            assert!(later.contains(&pos2(4.0, 4.0)));
+        }
+    }
 }

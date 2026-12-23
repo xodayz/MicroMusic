@@ -10,6 +10,7 @@
 //! - `setup`   : guía paso a paso de la primera vez.
 //! - `soloist` : arranca y controla Spotify Soloist (el que reproduce el audio).
 //! - `updater` : mantiene Soloist al día (caduca cada 90 días).
+//! - `release` : avisa de versiones nuevas de MicroMusic y las instala.
 //! - `mdns`    : anuncia Soloist en la red para emparejarlo.
 //! - `media`   : teclas multimedia y panel de Windows.
 //! - `app`     : estado y lógica de la aplicación.
@@ -22,6 +23,7 @@ mod config;
 mod covers;
 mod mdns;
 mod media;
+mod release;
 mod setup;
 mod skeleton;
 mod soloist;

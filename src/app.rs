@@ -10,12 +10,13 @@ use crate::api::{self, AlbumRef, Api, Artist, Device, Playlist, SearchResults, S
 use crate::auth;
 use crate::config::{Config, Tokens};
 use crate::media::{Media, MediaKey};
+use crate::release::Release;
 use crate::soloist::{self, Entity, Soloist, SoloistCommand, SoloistEvent};
 use crate::setup::Setup;
 use crate::updater;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -162,6 +163,15 @@ pub enum Dialog {
     DeletePlaylist { uri: String, name: String },
 }
 
+/// Actualización de la propia app.
+pub enum Update {
+    None,
+    Available(Release),
+    /// Avance de 0 a 1000.
+    Downloading(Release, Arc<AtomicU32>),
+    Failed(Release, String),
+}
+
 /// Mensajes de los hilos de trabajo hacia la interfaz.
 pub enum Msg {
     LoggedIn(Arc<Api>, User),
@@ -189,6 +199,9 @@ pub enum Msg {
     /// Cambió la playlist abierta en el servidor.
     ContentChanged(String),
     SoloistDownloaded(Result<PathBuf, String>),
+    /// Resultado de buscar versiones; `true` si lo pidió el usuario.
+    Release(Result<Option<Release>, String>, bool),
+    InstallerReady(Result<PathBuf, String>),
     Error(String),
     Info(String),
 }
@@ -354,6 +367,11 @@ pub struct MicroMusicApp {
     /// Id de Soloist en Spotify Connect, recordado para no preguntarlo en cada canción.
     sol_device: Arc<Mutex<Option<String>>>,
     pub(crate) updating: bool,
+    pub(crate) update: Update,
+    /// Se muestra el aviso de versión nueva.
+    pub(crate) show_update: bool,
+    pub(crate) checking: bool,
+    last_check: Option<Instant>,
     update_failed_at: Option<Instant>,
     media: Option<Media>,
 
@@ -458,6 +476,10 @@ impl MicroMusicApp {
             sol: SoloistStatus::default(),
             sol_device: Arc::default(),
             updating: false,
+            update: Update::None,
+            show_update: false,
+            checking: false,
+            last_check: None,
             update_failed_at: None,
             media: Media::new(cc),
             view: View::Home,
@@ -513,6 +535,7 @@ impl MicroMusicApp {
             toast: None,
         };
 
+        crate::release::clean();
         // Sesión guardada de una ejecución anterior.
         if let (Some(tokens), false) = (Tokens::load(), app.config.client_id.is_empty()) {
             app.api = Some(Arc::new(Api::new(app.config.client_id.clone(), tokens)));
@@ -932,6 +955,55 @@ impl MicroMusicApp {
             crate::views::need_fonts(&self.ctx, &e.artists);
         }
         self.queue = q;
+    }
+
+    // ── Versiones nuevas de MicroMusic ──
+
+    pub(crate) fn check_updates(&mut self, asked: bool) {
+        self.last_check = Some(Instant::now());
+        if self.checking || matches!(self.update, Update::Downloading(..)) {
+            return;
+        }
+        self.checking = true;
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Release(crate::release::check().map_err(|e| e.to_string()), asked));
+            ctx.request_repaint();
+        });
+    }
+
+    pub(crate) fn install_update(&mut self) {
+        let r = match &self.update {
+            Update::Available(r) | Update::Failed(r, _) => r.clone(),
+            _ => return,
+        };
+        if !crate::release::installed() {
+            self.show_update = false;
+            if open::that(&r.page).is_err() {
+                self.notify("No se pudo abrir el navegador", true);
+            }
+            return;
+        }
+        let progress = Arc::new(AtomicU32::new(0));
+        self.update = Update::Downloading(r.clone(), progress.clone());
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::InstallerReady(crate::release::download(&r, &progress).map_err(|e| e.to_string())));
+            ctx.request_repaint();
+        });
+    }
+
+    fn finish_app_update(&mut self, result: Result<PathBuf, String>) {
+        let launched = result.and_then(|p| crate::release::launch(&p).map_err(|e| e.to_string()));
+        match (launched, std::mem::replace(&mut self.update, Update::None)) {
+            // El instalador espera a que nos cerremos y vuelve a abrir la app.
+            (Ok(()), _) => self.ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            (Err(e), Update::Downloading(r, _)) => {
+                self.update = Update::Failed(r, e);
+                self.show_update = true;
+            }
+            _ => {}
+        }
     }
 
     // ── Navegación y carga de datos ──
@@ -1848,6 +1920,23 @@ impl MicroMusicApp {
                     self.notify(text, failed);
                 }
                 Msg::SoloistDownloaded(r) => self.finish_update(r),
+                Msg::InstallerReady(r) => self.finish_app_update(r),
+                Msg::Release(r, asked) => {
+                    self.checking = false;
+                    match r {
+                        Ok(Some(r)) => {
+                            // No se repite el aviso de una versión que ya se dejó para más tarde.
+                            let known = matches!(&self.update, Update::Available(old) | Update::Failed(old, _) if *old == r);
+                            if !known {
+                                self.update = Update::Available(r);
+                            }
+                            self.show_update |= asked || !known;
+                        }
+                        Ok(None) if asked => self.notify("Ya tienes la última versión", false),
+                        Err(_) if asked => self.notify("No se pudo comprobar. Revisa tu conexión a internet.", true),
+                        _ => {}
+                    }
+                }
                 Msg::Error(e) => self.handle_error(e),
                 Msg::Info(text) => {
                     if !text.is_empty() {
@@ -1973,6 +2062,11 @@ impl MicroMusicApp {
                 self.sol.days_left = Some(0);
                 self.sol.message = "Esta versión del reproductor ha caducado".into();
             }
+        }
+        // Versiones nuevas: al abrir (terminada la guía) y luego dos veces al día.
+        let due = self.last_check.is_none_or(|t| t.elapsed() > Duration::from_secs(12 * 3600));
+        if due && self.config.check_updates && self.setup.is_none() {
+            self.check_updates(false);
         }
         // Renovación automática antes de que caduque, sin cortar la música.
         let days = self.sol.days_left.unwrap_or(u32::MAX);

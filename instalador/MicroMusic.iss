@@ -56,8 +56,15 @@ Name: "{autodesktop}\MicroMusic"; Filename: "{app}\micromusic.exe"; Tasks: escri
 ; Si falla (sin internet), no pasa nada: la app lo vuelve a intentar al abrirse.
 Filename: "{app}\micromusic.exe"; Parameters: "--instalar-reproductor"; StatusMsg: "Descargando el reproductor oficial de Spotify..."; Flags: runhidden waituntilterminated
 Filename: "{app}\micromusic.exe"; Description: "Abrir MicroMusic"; Flags: nowait postinstall skipifsilent
+; Actualización pedida desde la propia app: se vuelve a abrir sola.
+Filename: "{app}\micromusic.exe"; Flags: nowait; Check: Reabrir
 
 [Code]
+function Reabrir: Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:ABRIR|0}') = '1');
+end;
+
 { Cierra solo el MicroMusic de esta carpeta (y su reproductor), primero por las buenas. }
 procedure CloseApp;
 var

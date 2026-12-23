@@ -36,6 +36,7 @@ MicroMusic (Rust + egui)
 | `src/mdns.rs` | Anuncia el reproductor en la Wi-Fi para emparejarlo. |
 | `src/config.rs` | Guarda ajustes y tokens en `%APPDATA%\MicroMusic`. |
 | `src/skeleton.rs` | Siluetas mientras carga y pantalla de error. |
+| `src/release.rs` | Avisa de versiones nuevas y las instala. |
 | `src/setup.rs` | Guía paso a paso de la primera vez. |
 | `instalador/` | Script del instalador de Windows. |
 | `src/themes.rs` | Las 13 paletas de colores y el cálculo de contraste. |
@@ -49,6 +50,14 @@ MicroMusic (Rust + egui)
 Para generar el instalador: `powershell -ExecutionPolicy Bypass -File instalador\crear.ps1` (necesita Rust e [Inno Setup 6](https://jrsoftware.org/isinfo.php)). Queda en `target\instalador`.
 
 Para probar con un perfil vacío, abre la app con la variable `MICROMUSIC_DIR` apuntando a otra carpeta.
+
+## Publicar una versión nueva
+
+La app mira la última versión publicada en GitHub al abrirse y cada 12 horas, y ofrece instalarla.
+
+1. Sube el número de `version` en `Cargo.toml` y ejecuta `instalador\crear.ps1`.
+2. Crea en GitHub una *release* con la etiqueta `v` + ese número (por ejemplo `v0.4.0`) y adjunta `MicroMusic-Instalador.exe` sin cambiarle el nombre.
+3. En las notas, pon una línea que empiece por «Novedades» y debajo los cambios con guiones: son los que salen en el aviso.
 
 ## Puesta en marcha manual
 
