@@ -181,6 +181,17 @@ pub fn view(app: &MicroMusicApp, ui: &mut Ui) {
     });
 }
 
+/// Silueta del DJ: dos bloques con su título.
+pub fn dj(ui: &mut Ui) {
+    line(ui, 120.0, 34.0);
+    for _ in 0..2 {
+        ui.add_space(16.0);
+        line(ui, 240.0, 26.0);
+        line(ui, 320.0, 16.0);
+        rows(ui, Some(5), true, true);
+    }
+}
+
 /// Silueta de los resultados, según la pestaña de búsqueda.
 pub fn search(ui: &mut Ui, tab: SearchTab) {
     fixed(ui, |ui| match tab {

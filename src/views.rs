@@ -7,7 +7,7 @@
 
 use crate::api::{self, AlbumRef, Artist, Show, Track};
 use crate::app::{
-    Content, Ctl, Dialog, LibFilter, LibItem, ListKind, MicroMusicApp, PlayReq, Repeat, SearchTab, Sleep, Sort, Update, View,
+    Content, Ctl, Dialog, LibFilter, LibItem, ListKind, MicroMusicApp, PlayReq, PlaylistForm, Repeat, SearchTab, Sleep, Sort, Update, View,
 };
 use crate::skeleton;
 use crate::themes::{self, th, DANGER};
@@ -53,6 +53,8 @@ mod ic {
     pub const EXPAND: char = '\u{E740}';
     pub const TREND: char = '\u{E9D9}';
     pub const EDIT: char = '\u{E70F}';
+    pub const DJ: char = '\u{E7F6}';
+    pub const PICTURE: char = '\u{EB9F}';
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -62,6 +64,7 @@ enum ListSrc {
     SearchTracks,
     SearchEpisodes,
     HomeTop,
+    Dj,
 }
 
 /// Lo que se arrastra desde una fila de canción.
@@ -78,6 +81,11 @@ enum Action {
     PlayOne(Track),
     PlayContext(String, bool),
     PlayList(bool),
+    /// Empezar (o seguir) la mezcla del DJ.
+    PlayDj,
+    NextDjBlock,
+    RemixDj,
+    PickPicture(Option<std::path::PathBuf>),
     Queue(String),
     SkipTo(usize),
     Save(String, bool),
@@ -250,8 +258,8 @@ fn cover(ui: &Ui, rect: Rect, url: Option<&str>, radius: f32, fallback: char) {
     let painter = ui.painter();
     painter.rect_filled(rect, radius, th().selected);
     match url.map(|u| crate::covers::get(ui.ctx(), u, rect.width())) {
-        Some(Some(texture)) => {
-            egui::Image::new((texture, rect.size())).corner_radius(radius as u8).paint_at(ui, rect);
+        Some(Some((texture, alpha))) => {
+            egui::Image::new((texture, rect.size())).corner_radius(radius as u8).tint(Color32::WHITE.gamma_multiply(alpha)).paint_at(ui, rect);
         }
         Some(None) => {} // cargando
         None => {
@@ -717,13 +725,7 @@ fn track_menu(app: &MicroMusicApp, ui: &mut Ui, t: &Track, editable: bool, actio
     ui.menu_button("Añadir a playlist", |ui| {
         ui.set_min_width(200.0);
         if ui.button("Nueva playlist…").clicked() {
-            actions.push(Action::Dialog(Dialog::Playlist {
-                id: None,
-                name: t.name.clone(),
-                description: String::new(),
-                public: false,
-                add: vec![t.uri.clone()],
-            }));
+            actions.push(Action::Dialog(Dialog::Playlist(PlaylistForm { name: t.name.clone(), add: vec![t.uri.clone()], ..Default::default() })));
             ui.close_menu();
         }
         ui.separator();
@@ -783,15 +785,20 @@ pub fn draw(app: &mut MicroMusicApp, ctx: &egui::Context) {
             .show(ctx, |ui| {
                 top_bar(app, ui, &mut actions);
                 banner(app, ui, &mut actions);
-                if app.show_now {
+                let slide = ctx.animate_bool_with_time_and_easing(egui::Id::new("now-slide"), app.show_now, 0.38, egui::emath::easing::cubic_in_out);
+                if slide >= 1.0 {
                     now_view(app, ui, &mut actions);
                     return;
+                }
+                if slide > 0.0 {
+                    now_sliding(app, ui, slide, &mut actions);
                 }
                 match app.view.clone() {
                     View::Settings => settings_view(app, ui, &mut actions),
                     _ if app.api.is_none() => welcome_view(app, ui, &mut actions),
                     View::Search => search_view(app, ui, &mut actions),
                     View::Library => library_view(app, ui, &mut actions),
+                    View::Dj => dj_view(app, ui, &mut actions),
                     _ => content_view(app, ui, &mut actions),
                 }
             });
@@ -818,6 +825,11 @@ fn apply(app: &mut MicroMusicApp, ctx: &egui::Context, action: Action) {
         Action::Back => app.back(),
         Action::Forward => app.go_forward(),
         Action::PlayAt(ListSrc::Content, i) => app.play_visible(i),
+        Action::PlayAt(ListSrc::Dj, i) => app.play_dj(i),
+        Action::PlayDj => app.play_dj(0),
+        Action::NextDjBlock => app.next_dj_block(),
+        Action::RemixDj => app.remix_dj(),
+        Action::PickPicture(p) => app.pick_picture(p),
         Action::PlayAt(src, i) => {
             let tracks: Vec<Track> = match (src, &app.content, &app.search) {
                 (ListSrc::Popular, Content::Artist { popular, .. }, _) => popular.clone(),
@@ -1011,7 +1023,7 @@ fn shortcuts(app: &MicroMusicApp, ctx: &egui::Context, actions: &mut Actions) {
 }
 
 fn new_playlist() -> Action {
-    Action::Dialog(Dialog::Playlist { id: None, name: String::new(), description: String::new(), public: false, add: Vec::new() })
+    Action::Dialog(Dialog::Playlist(PlaylistForm::default()))
 }
 
 // ───────────────────────────── Paneles ─────────────────────────────
@@ -1085,6 +1097,7 @@ fn sidebar(app: &mut MicroMusicApp, ctx: &egui::Context, actions: &mut Actions) 
                 for (icon, label, view) in [
                     (ic::HOME, "Inicio", View::Home),
                     (ic::SEARCH, "Buscar", View::Search),
+                    (ic::DJ, "Tu DJ", View::Dj),
                     (ic::HEART, "Canciones que te gustan", View::Liked),
                     (ic::TREND, "Lo que más escuchas", View::Top),
                     (ic::MIC, "Tus episodios", View::Episodes),
@@ -1113,7 +1126,9 @@ fn sidebar(app: &mut MicroMusicApp, ctx: &egui::Context, actions: &mut Actions) 
             lib_chips(app, ui);
             ui.add(egui::TextEdit::singleline(&mut app.lib_query).hint_text("Filtrar biblioteca").desired_width(f32::INFINITY).margin(vec2(8.0, 5.0)));
             ui.add_space(2.0);
+            let area = ui.available_rect_before_wrap();
             if !app.library_loaded {
+                reveal(ui, "sidebar", area, false, th().sidebar);
                 match &app.library_error {
                     None => skeleton::sidebar(ui),
                     // En la propia pantalla de biblioteca ya sale el error grande.
@@ -1135,6 +1150,7 @@ fn sidebar(app: &mut MicroMusicApp, ctx: &egui::Context, actions: &mut Actions) 
                     library_row(app, ui, items[i], actions);
                 }
             });
+            reveal(ui, "sidebar", area, true, th().sidebar);
         });
 }
 
@@ -1155,10 +1171,13 @@ fn library_row(app: &MicroMusicApp, ui: &mut Ui, it: &LibItem, actions: &mut Act
     }
     let img = Rect::from_center_size(pos2(rect.left() + 26.0, rect.center().y), Vec2::splat(40.0));
     cover(ui, img, it.image.as_deref(), if it.filter == LibFilter::Artists { 20.0 } else { 4.0 }, lib_icon(it.filter));
+    let over_play = ui.rect_contains_pointer(rect) && it.filter != LibFilter::Shows && cover_play(ui, img, app, &it.uri, actions);
     let w = rect.width() - 66.0;
     text(ui, pos2(rect.left() + 56.0, rect.top() + 8.0), &it.title, 14.0, if playing { th().playing } else { th().text }, w);
     text(ui, pos2(rect.left() + 56.0, rect.top() + 28.0), &it.subtitle, 12.0, th().muted, w);
-    if resp.double_clicked() && it.filter != LibFilter::Shows {
+    if over_play {
+        // El clic era para el botón.
+    } else if resp.double_clicked() && it.filter != LibFilter::Shows {
         actions.push(Action::PlayContext(it.uri.clone(), false));
     } else if resp.clicked() {
         actions.extend(nav(&it.uri));
@@ -1184,6 +1203,20 @@ fn library_row(app: &MicroMusicApp, ui: &mut Ui, it: &LibItem, actions: &mut Act
             ui.close_menu();
         }
     });
+}
+
+/// Botón translúcido de reproducir sobre una portada pequeña. `true` si el ratón está encima.
+fn cover_play(ui: &mut Ui, img: Rect, app: &MicroMusicApp, uri: &str, actions: &mut Actions) -> bool {
+    let current = !uri.is_empty() && uri == app.now.context_uri;
+    let (icon, tip) = if current && app.now.playing { (ic::PAUSE, "Pausa") } else { (ic::PLAY, "Reproducir") };
+    let resp = ui.interact(img, ui.id().with(("play", uri)), Sense::click());
+    let hot = resp.hovered();
+    ui.painter().rect_filled(img, 4.0, Color32::from_black_alpha(if hot { 175 } else { 125 }));
+    ui.painter().text(img.center(), Align2::CENTER_CENTER, icon, icon_font(if hot { 19.0 } else { 17.0 }), Color32::WHITE);
+    if resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip).clicked() {
+        actions.push(if current { Action::Ctl(Ctl::TogglePlay) } else { Action::PlayContext(uri.to_owned(), false) });
+    }
+    hot
 }
 
 fn top_bar(app: &MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
@@ -1392,6 +1425,9 @@ fn player_bar(app: &mut MicroMusicApp, ctx: &egui::Context, actions: &mut Action
             let bar = Rect::from_center_size(v.center(), vec2(74.0, 4.0));
             let (live, done) = thin_slider(ui, "volume", bar, vol / 100.0);
             app.volume_drag = live.map(|f| f * 100.0);
+            if let Some(f) = live {
+                app.volume_live((f * 100.0).round() as u8);
+            }
             if let Some(f) = done {
                 app.volume_drag = None;
                 actions.push(Action::Ctl(Ctl::Volume((f * 100.0).round() as u8)));
@@ -1550,6 +1586,19 @@ fn mini_player(app: &mut MicroMusicApp, ctx: &egui::Context, actions: &mut Actio
     });
 }
 
+/// La misma vista mientras baja (o vuelve a subir), por encima de lo que hubiera.
+fn now_sliding(app: &MicroMusicApp, ui: &Ui, slide: f32, actions: &mut Actions) {
+    let inner = ui.available_rect_before_wrap();
+    let area = Rect::from_min_max(pos2(inner.left() - 24.0, inner.top()), inner.max + vec2(14.0, 0.0));
+    let up = vec2(0.0, (slide - 1.0) * area.height());
+    egui::Area::new(egui::Id::new("now-sliding")).order(egui::Order::Middle).fixed_pos(area.min).constrain(false).show(ui.ctx(), |ui| {
+        ui.set_clip_rect(area);
+        ui.allocate_rect(area, Sense::click()); // que los clics no pasen a lo de debajo
+        ui.painter().rect_filled(area.translate(up), 0.0, th().bg);
+        ui.allocate_new_ui(UiBuilder::new().max_rect(inner.translate(up)), |ui| now_view(app, ui, actions));
+    });
+}
+
 /// Vista grande de lo que suena.
 fn now_view(app: &MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
     let full = ui.available_rect_before_wrap();
@@ -1568,6 +1617,9 @@ fn now_view(app: &MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
     };
     let line = [app.now.album.as_str(), quality].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
     text(ui, pos2(img.left(), img.bottom() + 76.0), &line, 13.0, th().muted, side - 50.0);
+    if let Some((b, _)) = app.dj.at.filter(|_| app.dj.on).and_then(|i| app.dj.block_of(i)) {
+        text(ui, pos2(img.left(), img.bottom() + 97.0), &format!("Tu DJ · {}", app.dj.blocks[b].title), 13.0, th().playing, side);
+    }
     heart(ui, Rect::from_center_size(pos2(img.right() - 18.0, img.bottom() + 36.0), Vec2::splat(40.0)), app, &app.now.uri, 24.0, false, actions);
 }
 
@@ -1587,52 +1639,131 @@ fn toast(app: &MicroMusicApp, ctx: &egui::Context) {
 }
 
 fn dialog(app: &mut MicroMusicApp, ctx: &egui::Context, actions: &mut Actions) {
+    let picking = app.picking;
     let Some(d) = &mut app.dialog else { return };
-    let modal = egui::Modal::new(egui::Id::new("dialog")).show(ctx, |ui| {
-        ui.set_width(380.0);
-        match d {
-            Dialog::Playlist { id, name, description, public, .. } => {
-                ui.label(bold(if id.is_some() { "Editar playlist" } else { "Nueva playlist" }, 20.0));
-                ui.add_space(6.0);
-                ui.label("Nombre");
-                let first = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY).margin(vec2(8.0, 6.0)));
-                if ui.memory(|m| m.focused().is_none()) {
-                    first.request_focus();
+    let modal = egui::Modal::new(egui::Id::new("dialog")).frame(modal_frame(ctx)).show(ctx, |ui| match d {
+        Dialog::Playlist(f) => playlist_form(f, picking, ui, actions),
+        Dialog::DeletePlaylist { uri, name } => {
+            ui.set_width(400.0);
+            modal_title(ui, &format!("¿Eliminar «{name}»?"), actions);
+            ui.add_space(4.0);
+            ui.label(muted("Se quitará de tu biblioteca. Spotify permite recuperarla desde su web durante 90 días."));
+            ui.add_space(18.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add(egui::Button::new(bold("Eliminar", 14.0).color(Color32::WHITE)).fill(DANGER).corner_radius(17).min_size(vec2(0.0, 34.0))).clicked() {
+                    actions.push(Action::DeletePlaylist(uri.clone()));
                 }
-                ui.label("Descripción (opcional)");
-                ui.add(egui::TextEdit::multiline(description).desired_rows(2).desired_width(f32::INFINITY).margin(vec2(8.0, 6.0)));
-                ui.checkbox(public, "Visible en tu perfil");
-                ui.add_space(8.0);
-                let ok = !name.trim().is_empty();
-                let enter = first.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let clicked = ui.add_enabled_ui(ok, |ui| primary_button(ui, if id.is_some() { "Guardar" } else { "Crear" }).clicked()).inner;
-                    if ok && (clicked || enter) {
-                        actions.push(Action::SubmitPlaylist);
-                    }
-                    if ui.button("Cancelar").clicked() {
-                        actions.push(Action::CloseDialog);
-                    }
-                });
-            }
-            Dialog::DeletePlaylist { uri, name } => {
-                ui.label(bold(format!("¿Eliminar «{name}»?"), 20.0));
-                ui.label(muted("Se quitará de tu biblioteca. Spotify permite recuperarla desde su web durante 90 días."));
-                ui.add_space(8.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(egui::Button::new(bold("Eliminar", 14.0).color(Color32::WHITE)).fill(DANGER).corner_radius(17).min_size(vec2(0.0, 34.0))).clicked() {
-                        actions.push(Action::DeletePlaylist(uri.clone()));
-                    }
-                    if ui.button("Cancelar").clicked() {
-                        actions.push(Action::CloseDialog);
-                    }
-                });
-            }
+                quiet_button(ui, "Cancelar", actions);
+            });
         }
     });
-    if modal.backdrop_response.clicked() {
+    if modal.backdrop_response.clicked() && !picking {
         actions.push(Action::CloseDialog);
     }
+}
+
+fn modal_frame(ctx: &egui::Context) -> egui::Frame {
+    egui::Frame::popup(&ctx.style()).inner_margin(24).corner_radius(14)
+}
+
+/// Título con la ✕ de cerrar a la derecha.
+fn modal_title(ui: &mut Ui, title: &str, actions: &mut Actions) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+    text_bold(ui, r.min, title, 21.0, th().text, r.width() - 44.0);
+    if icon_at(ui, Rect::from_center_size(pos2(r.right() - 12.0, r.top() + 13.0), Vec2::splat(30.0)), ic::CLOSE, 12.0, th().muted, "Cerrar (Esc)").clicked() {
+        actions.push(Action::CloseDialog);
+    }
+}
+
+fn quiet_button(ui: &mut Ui, label: &str, actions: &mut Actions) {
+    let b = egui::Button::new(label).fill(Color32::TRANSPARENT).corner_radius(17).min_size(vec2(0.0, 34.0));
+    if ui.add(b).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+        actions.push(Action::CloseDialog);
+    }
+}
+
+/// Interruptor con su explicación a la izquierda; toda la fila se puede pulsar.
+fn switch_row(ui: &mut Ui, on: &mut bool, title: &str, detail: &str) {
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+    }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *on, title));
+    text(ui, r.min, title, 14.0, th().text, r.width() - 60.0);
+    text(ui, r.min + vec2(0.0, 20.0), detail, 12.0, th().muted, r.width() - 60.0);
+    let t = ui.ctx().animate_bool(resp.id, *on);
+    let track = Rect::from_center_size(pos2(r.right() - 21.0, r.center().y), vec2(40.0, 22.0));
+    ui.painter().rect_filled(track, 11.0, th().selected.lerp_to_gamma(th().accent, t));
+    let x = egui::lerp(track.left() + 11.0..=track.right() - 11.0, t);
+    ui.painter().circle_filled(pos2(x, track.center().y), 8.0, if t > 0.5 { th().on_accent } else { th().text });
+    resp.on_hover_cursor(CursorIcon::PointingHand);
+}
+
+/// Crear o editar una playlist: la portada a la izquierda y los datos a la derecha.
+fn playlist_form(f: &mut PlaylistForm, picking: bool, ui: &mut Ui, actions: &mut Actions) {
+    const SIDE: f32 = 196.0;
+    const MAX_NAME: usize = 100;
+    ui.set_width(580.0);
+    modal_title(ui, if f.id.is_some() { "Editar playlist" } else { "Nueva playlist" }, actions);
+    ui.add_space(12.0);
+    // También se puede soltar un archivo en la ventana.
+    if let Some(p) = ui.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone())) {
+        actions.push(Action::PickPicture(Some(p)));
+    }
+    let mut enter = false;
+    ui.horizontal_top(|ui| {
+        let (r, resp) = ui.allocate_exact_size(Vec2::splat(SIDE), Sense::click());
+        match &f.picture {
+            Some((_, tex)) => egui::Image::new((tex.id(), r.size())).corner_radius(10).paint_at(ui, r),
+            None if f.image.is_some() => cover(ui, r, f.image.as_deref(), 10.0, ic::NOTE),
+            None => {
+                ui.painter().rect_filled(r, 10.0, th().field);
+                ui.painter().rect_stroke(r, 10.0, Stroke::new(1.0_f32, th().selected), egui::StrokeKind::Inside);
+            }
+        }
+        let empty = f.picture.is_none() && f.image.is_none();
+        let dropping = ui.input(|i| !i.raw.hovered_files.is_empty());
+        let hot = resp.hovered() || dropping || picking;
+        if empty || hot {
+            let color = if empty { if hot { th().text } else { th().muted } } else { Color32::WHITE };
+            if !empty {
+                ui.painter().rect_filled(r, 10.0, Color32::from_black_alpha(150));
+            }
+            let label = if picking { "Abriendo…" } else if dropping { "Suéltala aquí" } else if empty { "Añadir imagen" } else { "Cambiar imagen" };
+            ui.painter().text(r.center() - vec2(0.0, 14.0), Align2::CENTER_CENTER, ic::PICTURE, icon_font(34.0), color);
+            ui.painter().text(r.center() + vec2(0.0, 24.0), Align2::CENTER_CENTER, label, FontId::proportional(14.0), color);
+        }
+        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() && !picking {
+            actions.push(Action::PickPicture(None));
+        }
+        ui.add_space(12.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.label(muted("Nombre").size(12.5));
+            let first = ui.add(
+                egui::TextEdit::singleline(&mut f.name).hint_text("Ponle un nombre").char_limit(MAX_NAME).font(FontId::proportional(15.0)).desired_width(f32::INFINITY).margin(vec2(12.0, 9.0)),
+            );
+            if ui.memory(|m| m.focused().is_none()) {
+                first.request_focus();
+            }
+            enter = first.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            ui.add_space(4.0);
+            ui.label(muted("Descripción (opcional)").size(12.5));
+            ui.add(egui::TextEdit::multiline(&mut f.description).hint_text("¿De qué va?").char_limit(300).desired_rows(6).desired_width(f32::INFINITY).margin(vec2(12.0, 9.0)));
+        });
+    });
+    ui.add_space(16.0);
+    switch_row(ui, &mut f.public, "Visible en tu perfil", "Cualquiera que vea tu perfil de Spotify podrá encontrarla.");
+    ui.add_space(16.0);
+    let ok = !f.name.trim().is_empty();
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let label = if f.id.is_some() { "Guardar" } else { "Crear" };
+        let clicked = ui.add_enabled_ui(ok, |ui| primary_button(ui, label).clicked()).inner;
+        if ok && (clicked || enter) {
+            actions.push(Action::SubmitPlaylist);
+        }
+        quiet_button(ui, "Cancelar", actions);
+    });
 }
 
 /// Aviso de versión nueva: actualizar es un solo clic.
@@ -1693,7 +1824,123 @@ fn update_dialog(update: &Update, ctx: &egui::Context, actions: &mut Actions) {
 
 // ───────────────────────────── Vistas centrales ─────────────────────────────
 
+const REVEAL: f64 = 0.45;
+
+/// Al terminar una carga (`ready` pasa a ser verdad) descubre `area` con un fundido en
+/// diagonal, de arriba a la izquierda hacia abajo a la derecha. Se llama en cada frame,
+/// después de dibujar: lo que hace es tapar con `fill` lo que aún no toca ver.
+fn reveal(ui: &Ui, key: &str, area: Rect, ready: bool, fill: Color32) {
+    #[derive(Clone, Copy)]
+    enum Step {
+        Waiting,
+        Since(f64),
+    }
+    let id = egui::Id::new(("reveal", key));
+    let now = ui.input(|i| i.time);
+    if !ready {
+        return ui.data_mut(|d| d.insert_temp(id, Step::Waiting));
+    }
+    let start = match ui.data(|d| d.get_temp::<Step>(id)) {
+        None => return, // ya estaba cargado
+        Some(Step::Since(t)) => t,
+        Some(Step::Waiting) => {
+            ui.data_mut(|d| d.insert_temp(id, Step::Since(now)));
+            now
+        }
+    };
+    let t = ((now - start) / REVEAL) as f32;
+    if t >= 1.0 {
+        return ui.data_mut(|d| d.remove::<Step>(id));
+    }
+    const N: usize = 16;
+    let mut mesh = egui::Mesh::default();
+    for y in 0..=N {
+        for x in 0..=N {
+            let (u, v) = (x as f32 / N as f32, y as f32 / N as f32);
+            mesh.colored_vertex(area.lerp_inside(vec2(u, v)), fill.gamma_multiply(1.0 - reveal_alpha(t, (u + v) / 2.0)));
+        }
+    }
+    for y in 0..N as u32 {
+        for x in 0..N as u32 {
+            let (a, w) = (y * (N as u32 + 1) + x, N as u32 + 1);
+            mesh.add_triangle(a, a + 1, a + w);
+            mesh.add_triangle(a + 1, a + w + 1, a + w);
+        }
+    }
+    ui.painter().add(mesh);
+    ui.ctx().request_repaint();
+}
+
+/// Visibilidad (0 a 1) en el momento `t` de un punto a distancia `d` por la diagonal.
+fn reveal_alpha(t: f32, d: f32) -> f32 {
+    const SOFT: f32 = 0.7;
+    let x = ((t * (1.0 + SOFT) - d) / SOFT).clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+fn dj_view(app: &MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
+    let dj = &app.dj;
+    let playing = dj.at.filter(|_| dj.on).and_then(|i| dj.block_of(i)).map(|b| b.0);
+    let area = ui.available_rect_before_wrap();
+    let waiting = dj.blocks.is_empty() && dj.error.is_none();
+    ScrollArea::vertical().id_salt("dj").auto_shrink([false, false]).drag_to_scroll(false).show(ui, |ui| {
+        ui.label(bold("Tu DJ", 28.0));
+        let line = match playing {
+            Some(b) => dj.blocks[b].intro.as_str(),
+            None if waiting => "Buscando música para ti. La primera vez tarda unos segundos…",
+            None => "Lo que te gusta y artistas del mismo estilo, en bloques cortos. No se acaba.",
+        };
+        ui.label(muted(line));
+        if let (Some(e), true) = (&dj.error, dj.blocks.is_empty()) {
+            if skeleton::error(ui, e) {
+                actions.push(Action::RemixDj);
+            }
+            return;
+        }
+        ui.add_space(8.0);
+        if waiting {
+            return skeleton::dj(ui);
+        }
+        ui.horizontal(|ui| {
+            if playing.is_none() {
+                if primary_button(ui, "Empezar").clicked() {
+                    actions.push(Action::PlayDj);
+                }
+            } else if primary_button(ui, "Cambiar de ambiente").on_hover_text("Salta al bloque siguiente").clicked() {
+                actions.push(Action::NextDjBlock);
+            }
+            let again = egui::Button::new(if dj.loading { "Preparando más…" } else { "Mezclar de nuevo" }).corner_radius(17).min_size(vec2(0.0, 34.0));
+            if ui.add_enabled(!dj.loading, again).clicked() {
+                actions.push(Action::RemixDj);
+            }
+        });
+        let o = RowOpts { src: ListSrc::Dj, show_cover: true, show_album: true, editable: false, reorder: false };
+        let mut pos = 0;
+        for (i, b) in dj.blocks.iter().enumerate() {
+            ui.add_space(16.0);
+            ui.label(bold(&b.title, 20.0).color(if playing == Some(i) { th().playing } else { th().text }));
+            ui.label(muted(&b.intro).size(13.0));
+            ui.add_space(2.0);
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for t in &b.tracks {
+                    track_row(app, ui, pos, t, o, actions);
+                    pos += 1;
+                }
+            });
+        }
+        ui.add_space(20.0);
+    });
+    reveal(ui, "dj", area, !waiting, th().bg);
+}
+
 fn content_view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
+    let (area, ready) = (ui.available_rect_before_wrap(), !matches!(app.content, Content::None));
+    draw_content(app, ui, actions);
+    reveal(ui, "content", area, ready, th().bg);
+}
+
+fn draw_content(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
     match &app.content {
         Content::None => skeleton::view(app, ui),
         Content::Failed(e) => {
@@ -1851,7 +2098,10 @@ fn tracks_view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
             editable,
             reorder: owned && app.filter.is_empty() && app.sort == Sort::Default && !app.loading,
         };
+        let body = Rect::from_min_max(ui.cursor().min, pos2(ui.clip_rect().right(), ui.clip_rect().bottom().max(ui.cursor().top())));
+        let waiting = list.tracks.is_empty() && app.loading;
         if list.tracks.is_empty() {
+            reveal(ui, "rows", body, !waiting, th().bg);
             if app.loading {
                 skeleton::list_body(ui, o.show_cover, o.show_album);
             } else if list.note.is_none() {
@@ -1875,6 +2125,7 @@ fn tracks_view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
         if app.loading && app.filter.is_empty() {
             skeleton::rows(ui, Some(3), o.show_cover, o.show_album);
         }
+        reveal(ui, "rows", body, true, th().bg);
         ui.add_space(20.0);
     });
 }
@@ -1914,13 +2165,14 @@ fn tracks_header(app: &mut MicroMusicApp, ui: &mut Ui, shown: usize, actions: &m
                 match &list.kind {
                     ListKind::Playlist { id, owned: true, public, description, .. } => {
                         if icon_button(ui, ic::EDIT, 15.0, th().muted, "Editar playlist").clicked() {
-                            actions.push(Action::Dialog(Dialog::Playlist {
+                            actions.push(Action::Dialog(Dialog::Playlist(PlaylistForm {
                                 id: Some(id.clone()),
                                 name: list.title.clone(),
                                 description: description.clone(),
                                 public: *public,
-                                add: Vec::new(),
-                            }));
+                                image: list.image.clone(),
+                                ..Default::default()
+                            })));
                         }
                         more_link(ui, &uri, actions);
                     }
@@ -1962,7 +2214,9 @@ fn library_view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
     ui.label(bold("Tu biblioteca", 28.0));
     lib_chips(app, ui);
     ui.add_space(6.0);
+    let area = ui.available_rect_before_wrap();
     if !app.library_loaded {
+        reveal(ui, "library", area, false, th().bg);
         match app.library_error.clone() {
             None => skeleton::cards(ui, false, app.lib_filter == LibFilter::Artists),
             Some(e) => {
@@ -1999,6 +2253,7 @@ fn library_view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
             });
         }
     });
+    reveal(ui, "library", area, true, th().bg);
 }
 
 fn search_view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
@@ -2052,7 +2307,9 @@ fn search_view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
             }
         }
     });
+    let area = ui.available_rect_before_wrap();
     let Some(res) = &app.search else {
+        reveal(ui, "search", area, false, th().bg);
         match &app.search_error {
             None => skeleton::search(ui, app.search_tab),
             Some(e) => {
@@ -2141,6 +2398,7 @@ fn search_view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
         }
         ui.add_space(20.0);
     });
+    reveal(ui, "search", area, true, th().bg);
 }
 
 fn welcome_view(app: &MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
@@ -2390,6 +2648,13 @@ fn settings_view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
             app.config.save();
         }
 
+        section(ui, "Tu DJ");
+        if ui.checkbox(&mut app.config.similar_artists, "Buscar artistas parecidos en ListenBrainz").changed() {
+            app.draft.similar_artists = app.config.similar_artists;
+            app.config.save();
+        }
+        ui.label(muted("Es una base de datos abierta. Solo se le pregunta por el nombre de algunos artistas que escuchas; no recibe tu cuenta.").size(12.5));
+
         ui.add_space(16.0);
         ui.label(muted(format!("MicroMusic {} · Contenido servido por Spotify. No es un producto de Spotify.", env!("CARGO_PKG_VERSION"))).size(12.0));
         ui.add_space(20.0);
@@ -2399,6 +2664,15 @@ fn settings_view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reveals_from_the_top_left() {
+        assert!((0..=10).all(|i| reveal_alpha(0.0, i as f32 / 10.0) == 0.0));
+        assert!((0..=10).all(|i| reveal_alpha(1.0, i as f32 / 10.0) == 1.0));
+        assert!(reveal_alpha(0.4, 0.0) > reveal_alpha(0.4, 0.5));
+        assert!(reveal_alpha(0.4, 0.3) > reveal_alpha(0.4, 0.9));
+    }
+
     use egui::{Event, PointerButton, RawInput};
 
     fn frame(ctx: &egui::Context, u: &Update, events: Vec<Event>) -> Vec<Action> {

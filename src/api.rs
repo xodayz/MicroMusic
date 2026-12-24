@@ -341,6 +341,8 @@ impl Api {
                 req = req.query(k, v);
             }
             let result = match body {
+                // Un texto suelto es una imagen en base64 (portada de playlist).
+                Some(Value::String(s)) => req.set("Content-Type", "image/jpeg").send_string(s),
                 Some(b) => req.send_json(b.clone()),
                 None if matches!(method, Method::Get) => req.call(),
                 // PUT/POST sin cuerpo: send_bytes envía "Content-Length: 0", que Spotify exige.
@@ -466,6 +468,20 @@ impl Api {
         self.pages::<Saved>("/me/tracks", &[("limit", "50")], &mut |items, total| {
             f(items.into_iter().map(|s| s.track).collect(), total)
         })
+    }
+
+    /// Una página al azar de "Canciones que te gustan".
+    pub fn liked_sample(&self) -> Result<Vec<Track>> {
+        #[derive(Deserialize)]
+        struct Saved {
+            track: Track,
+        }
+        let page = |offset: u32| self.get::<Paging<Saved>>("/me/tracks", &[("limit", "50"), ("offset", &offset.to_string())]);
+        let first = page(0)?;
+        let pages = first.total.unwrap_or(0).div_ceil(50);
+        let n = rand::random::<u32>() % pages.max(1);
+        let chosen = if n == 0 { first } else { page(n * 50)? };
+        Ok(chosen.items.into_iter().map(|s| s.track).collect())
     }
 
     pub fn followed_artists(&self) -> Result<Vec<Artist>> {
@@ -596,6 +612,12 @@ impl Api {
         self.send(Method::Put, &format!("/playlists/{id}"), &[], Some(body))
     }
 
+    pub fn set_playlist_image(&self, id: &str, jpeg: &[u8]) -> Result<()> {
+        use base64::Engine;
+        let body = base64::engine::general_purpose::STANDARD.encode(jpeg);
+        self.send(Method::Put, &format!("/playlists/{id}/images"), &[], Some(Value::String(body)))
+    }
+
     pub fn add_to_playlist(&self, id: &str, uris: &[String]) -> Result<()> {
         for chunk in uris.chunks(100) {
             self.send(Method::Post, &format!("/playlists/{id}/items"), &[], Some(serde_json::json!({ "uris": chunk })))?;
@@ -658,14 +680,22 @@ impl Api {
     /// Canciones destacadas de un artista. Spotify retiró "top tracks" en 2026; la búsqueda
     /// por artista ordena por relevancia y da un resultado muy parecido.
     pub fn artist_popular(&self, artist: &Artist) -> Result<Vec<Track>> {
-        let q = format!("artist:\"{}\"", artist.name);
+        let mut t = self.search_artist(&artist.name)?;
+        t.retain(|t| t.artists.iter().any(|a| a.uri == artist.uri));
+        Ok(t)
+    }
+
+    /// Como `artist_popular`, sabiendo solo el nombre.
+    pub fn tracks_by(&self, name: &str) -> Result<Vec<Track>> {
+        let mut t = self.search_artist(name)?;
+        t.retain(|t| t.artists.iter().any(|a| a.name.to_lowercase() == name.to_lowercase()));
+        Ok(t)
+    }
+
+    fn search_artist(&self, name: &str) -> Result<Vec<Track>> {
+        let q = format!("artist:\"{}\"", name.replace('"', " "));
         let r: SearchResults = self.get("/search", &[("q", &q), ("type", "track"), ("limit", "10")])?;
-        Ok(r.tracks
-            .map(|p| p.items)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|t| t.artists.iter().any(|a| a.uri == artist.uri))
-            .collect())
+        Ok(r.tracks.map(|p| p.items).unwrap_or_default())
     }
 
     /// `types` separados por comas. Spotify devuelve como mucho 10 por tipo y página.

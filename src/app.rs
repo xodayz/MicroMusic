@@ -9,7 +9,10 @@
 use crate::api::{self, AlbumRef, Api, Artist, Device, Playlist, SearchResults, Show, Track, User};
 use crate::auth;
 use crate::config::{Config, Tokens};
+use crate::dj::{self, Block};
 use crate::media::{Media, MediaKey};
+use crate::taskbar::Taskbar;
+use crate::picture::{self, Picture};
 use crate::release::Release;
 use crate::soloist::{self, Entity, Soloist, SoloistCommand, SoloistEvent};
 use crate::setup::Setup;
@@ -27,6 +30,7 @@ use std::time::{Duration, Instant};
 pub enum View {
     Home,
     Search,
+    Dj,
     Liked,
     Top,
     Episodes,
@@ -157,9 +161,59 @@ pub struct Library {
     pub shows: Vec<Show>,
 }
 
+/// Formulario de crear o editar una playlist.
+#[derive(Default)]
+pub struct PlaylistForm {
+    pub id: Option<String>,
+    pub name: String,
+    pub description: String,
+    pub public: bool,
+    /// Canciones que se añaden al crearla.
+    pub add: Vec<String>,
+    /// Portada que ya tiene.
+    pub image: Option<String>,
+    /// Portada nueva: el JPG y su vista previa.
+    pub picture: Option<(Vec<u8>, egui::TextureHandle)>,
+}
+
+/// Mezcla del DJ.
+#[derive(Default)]
+pub struct Dj {
+    pub blocks: Vec<Block>,
+    pub loading: bool,
+    pub error: Option<String>,
+    /// Lo que suena salió del DJ.
+    pub on: bool,
+    /// Empezar a sonar en cuanto la mezcla esté lista.
+    autoplay: bool,
+    /// Canción por la que va (índice contando todos los bloques).
+    pub at: Option<usize>,
+    /// Cuántas canciones tiene ya el reproductor.
+    sent: usize,
+}
+
+impl Dj {
+    pub fn tracks(&self) -> impl Iterator<Item = &Track> {
+        self.blocks.iter().flat_map(|b| &b.tracks)
+    }
+    /// (bloque, primera canción del bloque siguiente)
+    pub fn block_of(&self, track: usize) -> Option<(usize, usize)> {
+        let mut end = 0;
+        self.blocks.iter().enumerate().find_map(|(i, b)| {
+            end += b.tracks.len();
+            (track < end).then_some((i, end))
+        })
+    }
+    /// Dónde está `uri`, mirando primero de la posición actual en adelante.
+    fn find(&self, uri: &str) -> Option<usize> {
+        let from = self.at.unwrap_or(0);
+        self.tracks().skip(from).position(|t| t.uri == uri).map(|i| i + from).or_else(|| self.tracks().position(|t| t.uri == uri))
+    }
+}
+
 /// Ventanas emergentes con formulario.
 pub enum Dialog {
-    Playlist { id: Option<String>, name: String, description: String, public: bool, add: Vec<String> },
+    Playlist(PlaylistForm),
     DeletePlaylist { uri: String, name: String },
 }
 
@@ -194,10 +248,15 @@ pub enum Msg {
     PlayFallback(String, String),
     Devices(Vec<Device>),
     Queue(Vec<Track>),
-    PlaylistCreated(Playlist),
+    /// La playlist y, si la imagen falló, por qué.
+    PlaylistCreated(Playlist, Option<String>),
     LibraryChanged(String),
     /// Cambió la playlist abierta en el servidor.
     ContentChanged(String),
+    /// Bloques nuevos del DJ.
+    Dj(Result<Vec<Block>, String>),
+    /// Imagen elegida para una playlist (`None` si se canceló).
+    Picture(Option<Result<Picture, String>>),
     SoloistDownloaded(Result<PathBuf, String>),
     /// Resultado de buscar versiones; `true` si lo pidió el usuario.
     Release(Result<Option<Release>, String>, bool),
@@ -335,6 +394,14 @@ pub enum Sleep {
     EndOfTrack,
 }
 
+/// Volumen por mandar a otro dispositivo. Va de uno en uno: así nunca llega uno viejo
+/// después del último, y no se satura a Spotify al arrastrar.
+#[derive(Default)]
+struct VolumeOut {
+    next: Option<u8>,
+    busy: bool,
+}
+
 /// Qué reproducir. Si el contexto falla se prueba con `uris`.
 #[derive(Default)]
 pub struct PlayReq {
@@ -344,6 +411,8 @@ pub struct PlayReq {
     pub position_ms: u64,
     /// `Some(true)` = empezar en aleatorio.
     pub shuffle: Option<bool>,
+    /// Es la mezcla del DJ.
+    pub dj: bool,
 }
 
 // ───────────────────────────── App ─────────────────────────────
@@ -374,6 +443,7 @@ pub struct MicroMusicApp {
     last_check: Option<Instant>,
     update_failed_at: Option<Instant>,
     media: Option<Media>,
+    taskbar: Option<Taskbar>,
 
     pub(crate) view: View,
     history: Vec<View>,
@@ -430,7 +500,12 @@ pub struct MicroMusicApp {
     last_saved_ask: Instant,
     pub(crate) seek_drag: Option<f32>,
     pub(crate) volume_drag: Option<f32>,
+    /// Último volumen mandado sin soltar la barra, y cuándo.
+    volume_live: (u8, Instant),
+    volume_out: Arc<Mutex<VolumeOut>>,
     pub(crate) dialog: Option<Dialog>,
+    pub(crate) picking: bool,
+    pub(crate) dj: Dj,
 
     last_poll: Instant,
     poll_pending: bool,
@@ -482,6 +557,7 @@ impl MicroMusicApp {
             last_check: None,
             update_failed_at: None,
             media: Media::new(cc),
+            taskbar: Taskbar::new(cc),
             view: View::Home,
             history: Vec::new(),
             forward: Vec::new(),
@@ -529,7 +605,11 @@ impl MicroMusicApp {
             last_saved_ask: ago(60),
             seek_drag: None,
             volume_drag: None,
+            volume_live: (0, Instant::now()),
+            volume_out: Arc::default(),
             dialog: None,
+            picking: false,
+            dj: Dj::default(),
             last_poll: ago(60),
             poll_pending: false,
             toast: None,
@@ -691,6 +771,7 @@ impl MicroMusicApp {
         self.profile_pending = false;
         self.search_error = None;
         self.home_cache = None;
+        self.dj = Dj::default();
         self.saved.clear();
         self.asked_saved.clear();
         self.content = Content::None;
@@ -936,6 +1017,8 @@ impl MicroMusicApp {
                 self.now.set_position(position_ms);
                 self.now.playing = advancing;
             }
+            // Mientras se arrastra manda la barra.
+            SoloistEvent::Volume(_) if self.volume_drag.is_some() => {}
             SoloistEvent::Volume(v) => self.now.volume = v,
             SoloistEvent::Options { shuffle, repeat } => {
                 self.now.shuffle = shuffle;
@@ -1260,6 +1343,12 @@ impl MicroMusicApp {
                     self.run_search();
                 }
             }
+            View::Dj => {
+                self.loading = false;
+                if self.dj.blocks.is_empty() {
+                    self.mix_dj();
+                }
+            }
             View::Library | View::Settings => self.loading = false,
         }
     }
@@ -1425,6 +1514,7 @@ impl MicroMusicApp {
             self.notify("Inicia sesión para reproducir", true);
             return;
         }
+        self.dj.on = req.dj;
         if let Some(on) = req.shuffle {
             self.now.shuffle = on;
         }
@@ -1493,7 +1583,116 @@ impl MicroMusicApp {
             .as_ref()
             .filter(|r| first.is_episode() && !r.fully_played)
             .map_or(0, |r| r.resume_position_ms);
-        self.play(PlayReq { offset: context.is_some().then(|| first.uri.clone()), context_uri: context, uris, position_ms, shuffle: None });
+        self.play(PlayReq { offset: context.is_some().then(|| first.uri.clone()), context_uri: context, uris, position_ms, ..Default::default() });
+    }
+
+    // ── DJ ──
+
+    /// Prepara una mezcla, o la continuación de la que hay.
+    pub(crate) fn mix_dj(&mut self) {
+        if self.dj.loading || self.user.is_none() {
+            return;
+        }
+        self.dj.loading = true;
+        self.dj.error = None;
+        let similar = self.config.similar_artists;
+        let used = self.dj.tracks().map(|t| t.uri.clone()).collect();
+        self.spawn(move |api| Msg::Dj(dj::mix(&api.patient(|| true), similar, used).map_err(|e| e.to_string())));
+    }
+
+    /// Botón "Mezclar de nuevo".
+    pub(crate) fn remix_dj(&mut self) {
+        if !self.dj.loading {
+            // Lo que ya suena sigue sonando, pero deja de ser esta mezcla.
+            self.dj = Dj::default();
+            self.mix_dj();
+        }
+    }
+
+    pub(crate) fn play_dj(&mut self, from: usize) {
+        if self.dj.blocks.is_empty() {
+            self.dj.autoplay = true;
+            self.mix_dj();
+            return;
+        }
+        let uris: Vec<String> = self.dj.tracks().skip(from).take(MAX_URIS).map(|t| t.uri.clone()).collect();
+        if uris.is_empty() {
+            return;
+        }
+        self.dj.sent = from + uris.len();
+        self.dj.at = None;
+        self.play(PlayReq { uris, shuffle: Some(false), dj: true, ..Default::default() });
+    }
+
+    /// "Cambiar de ambiente": salta al bloque siguiente.
+    pub(crate) fn next_dj_block(&mut self) {
+        let next = self.dj.at.and_then(|i| self.dj.block_of(i)).map_or(0, |(_, end)| end);
+        if next < self.dj.tracks().count() {
+            self.play_dj(next);
+        } else {
+            self.dj.autoplay = true;
+            self.mix_dj();
+            self.notify("Preparando más música…", false);
+        }
+    }
+
+    fn set_dj(&mut self, r: Result<Vec<Block>, String>) {
+        self.dj.loading = false;
+        let autoplay = std::mem::take(&mut self.dj.autoplay);
+        match r {
+            Ok(blocks) => {
+                for b in &blocks {
+                    crate::views::need_fonts(&self.ctx, &b.title);
+                    b.tracks.iter().for_each(|t| self.fonts_for(t));
+                }
+                let first_new = self.dj.tracks().count();
+                self.dj.blocks.extend(blocks);
+                if autoplay {
+                    self.play_dj(first_new);
+                }
+            }
+            Err(e) if e.starts_with(auth::EXPIRED) => self.handle_error(e),
+            Err(e) => self.dj.error = Some(friendly(&e)),
+        }
+    }
+
+    /// Sigue lo que suena: presenta cada bloque y alarga la mezcla antes de que se acabe.
+    fn follow_dj(&mut self) {
+        if !self.dj.on {
+            return;
+        }
+        let current = self.dj.at.and_then(|i| self.dj.tracks().nth(i)).map(|t| &t.uri);
+        if current != Some(&self.now.uri) {
+            let before = self.dj.at.and_then(|i| self.dj.block_of(i)).map(|b| b.0);
+            // Una canción de la cola, por ejemplo: el DJ espera a que vuelva la suya.
+            let Some(at) = self.dj.find(&self.now.uri) else { return };
+            self.dj.at = Some(at);
+            if let Some((b, _)) = self.dj.block_of(at).filter(|(b, _)| Some(*b) != before) {
+                let b = &self.dj.blocks[b];
+                self.notify(format!("{} · {}", b.title, b.intro), false);
+            }
+        }
+        let Some(at) = self.dj.at else { return };
+        let total = self.dj.tracks().count();
+        let last_block = self.dj.block_of(at).is_some_and(|(b, _)| b + 1 == self.dj.blocks.len());
+        if last_block && self.dj.error.is_none() {
+            self.mix_dj();
+        }
+        // La cola suena antes que el resto de la lista: se añade solo al llegar a la última.
+        if at + 1 >= self.dj.sent && total > self.dj.sent {
+            let uris: Vec<String> = self.dj.tracks().skip(self.dj.sent).map(|t| t.uri.clone()).collect();
+            self.dj.sent = total;
+            match &self.soloist {
+                Some(s) if self.soloist_in_control() => {
+                    uris.into_iter().for_each(|u| s.send(SoloistCommand::AddToQueue(u)));
+                    s.send(SoloistCommand::GetQueue);
+                }
+                _ => self.spawn(move |api| match uris.iter().try_for_each(|u| api.queue(u)) {
+                    Ok(()) => Msg::Info(String::new()),
+                    Err(e) => Self::err(e),
+                }),
+            }
+        }
     }
 
     pub(crate) fn play_visible(&mut self, pos: usize) {
@@ -1550,7 +1749,64 @@ impl MicroMusicApp {
         }
     }
 
+    /// Cambia el volumen mientras se arrastra la barra. Al soltar llega `Ctl::Volume`.
+    pub(crate) fn volume_live(&mut self, v: u8) {
+        const EVERY: Duration = Duration::from_millis(50);
+        if v == self.volume_live.0 {
+            return;
+        }
+        if self.volume_live.1.elapsed() < EVERY {
+            self.ctx.request_repaint_after(EVERY);
+            return;
+        }
+        self.volume_live = (v, Instant::now());
+        if !self.should_use_soloist() {
+            self.send_volume(v);
+        } else if let Some(s) = self.soloist.as_ref().filter(|_| self.sol.is_active) {
+            s.send(SoloistCommand::Volume(v));
+        }
+    }
+
+    /// Volumen de otro dispositivo, por la Web API.
+    fn send_volume(&self, v: u8) {
+        const PAUSE: Duration = Duration::from_millis(250);
+        if self.api.is_none() {
+            return;
+        }
+        let mut out = lock(&self.volume_out);
+        out.next = Some(v);
+        if std::mem::replace(&mut out.busy, true) {
+            return; // el envío en marcha lo recogerá
+        }
+        let out = self.volume_out.clone();
+        self.spawn(move |api| {
+            let mut last = Ok(());
+            loop {
+                let v = {
+                    let mut out = lock(&out);
+                    out.busy = out.next.is_some();
+                    match out.next.take() {
+                        Some(v) => v,
+                        None => return Self::control_result(last),
+                    }
+                };
+                last = api.volume(v);
+                std::thread::sleep(PAUSE);
+            }
+        });
+    }
+
+    fn control_result(r: anyhow::Result<()>) -> Msg {
+        match r {
+            Ok(()) => Msg::Info(String::new()),
+            Err(e) if e.to_string().contains("404") => Msg::Error("No hay ningún dispositivo de Spotify activo.".into()),
+            Err(e) => Self::err(e),
+        }
+    }
+
     pub(crate) fn control(&mut self, c: Ctl) {
+        // Como en Spotify: «anterior» vuelve al principio si la canción ya está empezada.
+        let c = if matches!(c, Ctl::Prev) && self.now.position() > 3000 { Ctl::Seek(0) } else { c };
         // Actualización optimista para que la interfaz responda al instante.
         match &c {
             Ctl::TogglePlay => {
@@ -1593,9 +1849,12 @@ impl MicroMusicApp {
         if self.api.is_none() {
             return;
         }
+        if let Ctl::Volume(v) = c {
+            return self.send_volume(v);
+        }
         let playing = self.now.playing;
         self.spawn(move |api| {
-            let r = match c {
+            Self::control_result(match c {
                 Ctl::TogglePlay if playing => api.resume(),
                 Ctl::TogglePlay => api.pause(),
                 Ctl::Next => api.next(),
@@ -1604,14 +1863,7 @@ impl MicroMusicApp {
                 Ctl::Volume(v) => api.volume(v),
                 Ctl::Shuffle(on) => api.shuffle(on),
                 Ctl::Repeat(r) => api.repeat(r.as_str()),
-            };
-            match r {
-                Ok(()) => Msg::Info(String::new()),
-                Err(e) if e.to_string().contains("404") => {
-                    Msg::Error("No hay ningún dispositivo de Spotify activo.".into())
-                }
-                Err(e) => Self::err(e),
-            }
+            })
         });
         self.last_poll = Instant::now().checked_sub(Duration::from_millis(2300)).unwrap_or_else(Instant::now);
     }
@@ -1648,11 +1900,24 @@ impl MicroMusicApp {
     }
 
     pub(crate) fn save_playlist_dialog(&mut self) {
-        let Some(Dialog::Playlist { id, name, description, public, add }) = self.dialog.take() else { return };
+        let Some(Dialog::Playlist(f)) = self.dialog.take() else { return };
+        let PlaylistForm { id, name, description, public, add, picture, .. } = f;
         let name = name.trim().to_owned();
+        // La imagen va aparte: si falla, la playlist se queda igualmente guardada.
+        let send_picture = move |api: &Api, id: &str| -> Option<String> {
+            let e = api.set_playlist_image(id, &picture?.0).err().map(|e| e.to_string());
+            if e.is_none() {
+                // Spotify tarda un momento en servir la nueva.
+                std::thread::sleep(Duration::from_millis(1500));
+            }
+            e.map(|e| if e.contains("scope") { "falta tu permiso: pulsa «Renovar acceso»".into() } else { e })
+        };
         self.spawn(move |api| match id {
             Some(id) => match api.edit_playlist(&id, &name, description.trim(), public) {
-                Ok(()) => Msg::ContentChanged("Playlist actualizada".into()),
+                Ok(()) => Msg::ContentChanged(match send_picture(api, &id) {
+                    None => "Playlist actualizada".into(),
+                    Some(e) => format!("Error con la imagen: {e}"),
+                }),
                 Err(e) => Self::err(e),
             },
             None => {
@@ -1663,10 +1928,30 @@ impl MicroMusicApp {
                     Ok(p)
                 });
                 match created {
-                    Ok(p) => Msg::PlaylistCreated(p),
+                    Ok(p) => {
+                        let e = send_picture(api, &p.id);
+                        Msg::PlaylistCreated(p, e)
+                    }
                     Err(e) => Self::err(e),
                 }
             }
+        });
+    }
+
+    /// Abre el selector de archivos para la portada, o usa el archivo soltado en la ventana.
+    pub(crate) fn pick_picture(&mut self, dropped: Option<PathBuf>) {
+        if self.picking {
+            return;
+        }
+        self.picking = true;
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let r = match dropped {
+                Some(p) => Some(picture::load(&p)),
+                None => picture::choose(),
+            };
+            let _ = tx.send(Msg::Picture(r.map(|r| r.map_err(|e| e.to_string()))));
+            ctx.request_repaint();
         });
     }
 
@@ -1902,10 +2187,13 @@ impl MicroMusicApp {
                         self.set_queue(q.iter().map(track_entity).collect());
                     }
                 }
-                Msg::PlaylistCreated(p) => {
+                Msg::PlaylistCreated(p, image_error) => {
                     self.load_library();
                     self.navigate(View::Playlist(p.id));
-                    self.notify(format!("Playlist «{}» creada", p.name), false);
+                    match image_error {
+                        None => self.notify(format!("Playlist «{}» creada", p.name), false),
+                        Some(e) => self.notify(format!("Playlist creada, pero sin imagen: {e}"), true),
+                    }
                 }
                 Msg::LibraryChanged(text) => {
                     self.load_library();
@@ -1918,6 +2206,19 @@ impl MicroMusicApp {
                     }
                     let failed = text.starts_with("HTTP") || text.starts_with("Error");
                     self.notify(text, failed);
+                }
+                Msg::Dj(r) if self.api.is_some() => self.set_dj(r),
+                Msg::Dj(_) => {}
+                Msg::Picture(r) => {
+                    self.picking = false;
+                    match (r, &mut self.dialog) {
+                        (Some(Ok(p)), Some(Dialog::Playlist(f))) => {
+                            let tex = self.ctx.load_texture("portada", p.preview, egui::TextureOptions::LINEAR);
+                            f.picture = Some((p.jpeg, tex));
+                        }
+                        (Some(Err(e)), _) => self.notify(e, true),
+                        _ => {}
+                    }
                 }
                 Msg::SoloistDownloaded(r) => self.finish_update(r),
                 Msg::InstallerReady(r) => self.finish_app_update(r),
@@ -1948,7 +2249,9 @@ impl MicroMusicApp {
         while let Some(e) = self.sol_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.handle_soloist(e);
         }
-        for k in self.media.as_ref().map(|m| m.poll()).unwrap_or_default() {
+        let keys = self.media.as_ref().map(|m| m.poll()).unwrap_or_default();
+        let clicks = self.taskbar.as_ref().map(|t| t.poll()).unwrap_or_default();
+        for k in keys.into_iter().chain(clicks) {
             self.media_key(k);
         }
     }
@@ -1999,7 +2302,7 @@ impl MicroMusicApp {
         self.now.repeat = Repeat::from_str(&s.repeat_state);
         self.now.quality.clear();
         if let Some(d) = s.device {
-            if self.volume_drag.is_none() {
+            if self.volume_drag.is_none() && !lock(&self.volume_out).busy {
                 self.now.volume = d.volume_percent.unwrap_or(self.now.volume);
             }
             self.now.device = d.name;
@@ -2049,6 +2352,7 @@ impl MicroMusicApp {
         if self.api.is_some() && self.user.is_none() && !self.profile_pending && self.last_profile.elapsed() > Duration::from_secs(15) {
             self.load_profile();
         }
+        self.follow_dj();
         self.ask_saved();
         if self.search_typed.is_some_and(|t| t.elapsed() >= Duration::from_millis(380)) {
             self.run_search();
@@ -2086,6 +2390,9 @@ impl MicroMusicApp {
         }
         if let Some(m) = &mut self.media {
             m.update(&self.now);
+        }
+        if let Some(t) = &mut self.taskbar {
+            t.update(self.now.playing);
         }
         if self.toast.as_ref().is_some_and(|t| t.2.elapsed() > Duration::from_secs(5)) {
             self.toast = None;
@@ -2170,6 +2477,11 @@ fn plain_text(html: &str) -> String {
 }
 
 impl eframe::App for MicroMusicApp {
+    #[cfg(feature = "pruebas")]
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        crate::remote::hook(ctx, raw);
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.process_messages();
         self.tick();
@@ -2180,6 +2492,10 @@ impl eframe::App for MicroMusicApp {
         let next = if self.now.playing { 500 } else { 1500 };
         ctx.request_repaint_after(Duration::from_millis(next));
     }
+}
+
+fn lock(m: &Mutex<VolumeOut>) -> std::sync::MutexGuard<'_, VolumeOut> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
@@ -2202,6 +2518,17 @@ mod tests {
         assert_eq!(arrange(&l, "ROMEO", Sort::Default, false), [0, 2]);
         assert_eq!(arrange(&l, "", Sort::Title, false), [1, 2, 0]);
         assert_eq!(arrange(&l, "", Sort::Duration, true), [0, 2, 1]);
+    }
+
+    #[test]
+    fn dj_knows_its_block() {
+        let b = |uris: &[&str]| Block { tracks: uris.iter().map(|u| Track { uri: (*u).into(), ..Default::default() }).collect(), ..Default::default() };
+        let mut dj = Dj { blocks: vec![b(&["a", "b"]), b(&["c", "a"])], ..Default::default() };
+        assert_eq!([0, 1, 2, 3].map(|i| dj.block_of(i)), [Some((0, 2)), Some((0, 2)), Some((1, 4)), Some((1, 4))]);
+        assert_eq!(dj.block_of(4), None);
+        assert_eq!(dj.find("a"), Some(0));
+        dj.at = Some(1);
+        assert_eq!((dj.find("a"), dj.find("b"), dj.find("z")), (Some(3), Some(1), None));
     }
 
     #[test]

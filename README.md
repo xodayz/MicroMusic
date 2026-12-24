@@ -33,9 +33,13 @@ MicroMusic (Rust + egui)
 | `src/updater.rs` | Descarga y actualiza Soloist (comprueba la firma de Spotify). |
 | `src/covers.rs` | Carátulas: reintentos, caché en disco y miniaturas. |
 | `src/media.rs` | Teclas multimedia y panel de Windows. |
+| `src/taskbar.rs` | Botones en la vista previa de la barra de tareas. |
 | `src/mdns.rs` | Anuncia el reproductor en la Wi-Fi para emparejarlo. |
 | `src/config.rs` | Guarda ajustes y tokens en `%APPDATA%\MicroMusic`. |
 | `src/skeleton.rs` | Siluetas mientras carga y pantalla de error. |
+| `src/dj.rs` | El DJ: mezcla por bloques lo que te gusta con artistas parecidos. |
+| `src/picture.rs` | Prepara la imagen de una playlist. |
+| `src/remote.rs` | Solo para pruebas: maneja la app desde fuera. No va en el instalador. |
 | `src/release.rs` | Avisa de versiones nuevas y las instala. |
 | `src/setup.rs` | Guía paso a paso de la primera vez. |
 | `instalador/` | Script del instalador de Windows. |

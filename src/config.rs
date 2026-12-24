@@ -21,6 +21,8 @@ pub struct Config {
     pub auto_update_soloist: bool,
     /// Avisar cuando haya una versión nueva de MicroMusic.
     pub check_updates: bool,
+    /// El DJ pregunta a ListenBrainz por artistas parecidos.
+    pub similar_artists: bool,
     /// Normalización de volumen: "auto" | "off" | "quiet" | "normal" | "loud" (Soloist ≥ 2.1).
     pub normalization: String,
     /// La guía de la primera vez ya se terminó (o se saltó).
@@ -42,6 +44,7 @@ impl Default for Config {
             autostart_soloist: true,
             auto_update_soloist: true,
             check_updates: true,
+            similar_artists: true,
             normalization: "auto".to_owned(),
             setup_done: false,
             setup_step: 0,

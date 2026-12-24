@@ -34,7 +34,7 @@ const SCOPES: &str = "user-read-private user-library-read user-library-modify \
 playlist-read-private playlist-read-collaborative user-read-playback-state \
 user-modify-playback-state user-read-currently-playing user-read-recently-played \
 user-follow-read user-follow-modify user-top-read user-read-playback-position \
-playlist-modify-public playlist-modify-private";
+playlist-modify-public playlist-modify-private ugc-image-upload";
 
 /// Vida del refresh token: 180 días desde que el usuario acepta. Renovar no la alarga.
 const REFRESH_LIFETIME_DAYS: u64 = 180;

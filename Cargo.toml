@@ -1,6 +1,6 @@
 ﻿[package]
 name = "micromusic"
-version = "0.3.3"
+version = "0.4.0"
 build = "build.rs"
 edition = "2021"
 description = "Reproductor ligero de Spotify escrito en Rust (egui + Web API + Spotify Soloist)"
@@ -32,6 +32,11 @@ open = "5"
 # Teclas multimedia y panel de reproducción de Windows
 souvlaki = "0.8"
 raw-window-handle = "0.6"
+# Botones en la vista previa de la barra de tareas (la misma versión que ya usa souvlaki)
+windows = { version = "0.44", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+# Selector de archivos de Windows (imagen de una playlist)
+rfd = { version = "0.18", default-features = false }
 
 # Utilidades
 anyhow = "1"

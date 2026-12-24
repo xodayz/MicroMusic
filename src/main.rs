@@ -13,6 +13,9 @@
 //! - `release` : avisa de versiones nuevas de MicroMusic y las instala.
 //! - `mdns`    : anuncia Soloist en la red para emparejarlo.
 //! - `media`   : teclas multimedia y panel de Windows.
+//! - `taskbar` : botones en la vista previa de la barra de tareas.
+//! - `dj`      : mezcla por bloques con música conocida y parecida.
+//! - `picture` : prepara la imagen de una playlist.
 //! - `app`     : estado y lógica de la aplicación.
 //! - `views`   : la interfaz gráfica (egui).
 
@@ -21,12 +24,17 @@ mod app;
 mod auth;
 mod config;
 mod covers;
+mod dj;
 mod mdns;
 mod media;
+mod picture;
 mod release;
+#[cfg(feature = "pruebas")]
+mod remote;
 mod setup;
 mod skeleton;
 mod soloist;
+mod taskbar;
 mod themes;
 mod updater;
 mod views;

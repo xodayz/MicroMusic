@@ -23,7 +23,8 @@ type Id = (String, u32);
 
 enum State {
     Loading,
-    Ready(TextureHandle),
+    /// La textura y desde cuándo está, para que aparezca con un fundido.
+    Ready(TextureHandle, Instant),
     Failed(Instant),
 }
 
@@ -47,8 +48,10 @@ fn bucket(px: f32) -> u32 {
     [64, 128, 256, 512].into_iter().find(|b| px <= *b as f32 * 1.1).unwrap_or(1024)
 }
 
-/// Devuelve la textura si ya está; si no, la pide y devuelve `None`.
-pub fn get(ctx: &egui::Context, url: &str, size: f32) -> Option<egui::TextureId> {
+const FADE: f32 = 0.22;
+
+/// Devuelve la textura y su opacidad si ya está; si no, la pide y devuelve `None`.
+pub fn get(ctx: &egui::Context, url: &str, size: f32) -> Option<(egui::TextureId, f32)> {
     let shared = SHARED.get_or_init(|| start(ctx));
     let id = (url.to_owned(), bucket(size * ctx.pixels_per_point()));
     let frame = ctx.cumulative_pass_nr();
@@ -56,7 +59,13 @@ pub fn get(ctx: &egui::Context, url: &str, size: f32) -> Option<egui::TextureId>
     if let Some(e) = entries.get_mut(&id) {
         e.last_used = frame;
         match &e.state {
-            State::Ready(t) => return Some(t.id()),
+            State::Ready(t, since) => {
+                let alpha = (since.elapsed().as_secs_f32() / FADE).min(1.0);
+                if alpha < 1.0 {
+                    ctx.request_repaint();
+                }
+                return Some((t.id(), alpha));
+            }
             State::Loading => return None,
             State::Failed(at) if at.elapsed() < Duration::from_secs(20) => return None,
             State::Failed(_) => e.state = State::Loading,
@@ -110,7 +119,7 @@ fn worker(shared: &Shared, agent: &ureq::Agent, ctx: &egui::Context, dir: &std::
             continue;
         }
         let state = match load(agent, dir, &id.0, id.1) {
-            Some(img) => State::Ready(ctx.load_texture("cover", img, TextureOptions::LINEAR)),
+            Some(img) => State::Ready(ctx.load_texture("cover", img, TextureOptions::LINEAR), Instant::now()),
             None => State::Failed(Instant::now()),
         };
         if let Some(e) = shared.entries.lock().unwrap().get_mut(&id) {

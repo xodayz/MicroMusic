@@ -37,7 +37,8 @@
 | Reordenar canciones arrastrando | Sí | Solo en playlists tuyas, sin filtro ni orden |
 | Buscar y ordenar dentro de una lista | Sí | |
 | Ver las canciones de playlists ajenas | Parcial | Solo si colaboras en ellas; las demás se pueden reproducir enteras |
-| Carpetas de playlists, cambiar la portada | No | Las carpetas no están disponibles; la portada no se ha hecho |
+| Cambiar la portada de una playlist | Sí | JPG, PNG o WebP; se recorta y se comprime sola |
+| Carpetas de playlists | No | No están disponibles para apps externas |
 
 ## Descubrir
 
@@ -50,7 +51,8 @@
 | Ficha de artista y seguirlo | Sí | |
 | Canciones populares del artista | Parcial | Spotify retiró la lista oficial; se usa la búsqueda |
 | Explorar, novedades, artistas parecidos, recomendaciones | No | Spotify retiró el acceso en 2026 |
-| DJ, Wrapped, mixes con IA | No | Solo en las apps oficiales |
+| DJ | Parcial | Propio, sin voz ni IA: bloques de lo que más escuchas y de artistas parecidos según ListenBrainz (se puede apagar en Ajustes) |
+| Wrapped, mixes con IA | No | Solo en las apps oficiales |
 
 ## Podcasts, social y otros
 
