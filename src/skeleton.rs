@@ -4,12 +4,12 @@
 
 use crate::app::{MicroMusicApp, SearchTab, View};
 use crate::themes::th;
-use crate::views::{bold, columns, icon_font, muted, primary_button, section, tile_grid, CARD, CARD_GAP, CARD_H, ROW_H};
+use crate::views::{best_height, bold, columns, icon_font, muted, primary_button, section, tile_grid, CARD, CARD_GAP, CARD_H, ROW_H};
 use egui::{lerp, pos2, vec2, Rect, RichText, ScrollArea, Sense, Ui, Vec2};
 use std::time::Duration;
 
 /// Lo que ocupa bajo las tarjetas la barra de desplazamiento lateral de `shelf`.
-const SHELF_BAR: f32 = 20.0;
+pub const SHELF_BAR: f32 = 20.0;
 
 /// Bloque gris que "respira" mientras llegan los datos.
 fn block(ui: &Ui, rect: Rect, radius: f32) {
@@ -168,6 +168,23 @@ pub fn view(app: &MicroMusicApp, ui: &mut Ui) {
             section(ui, "Tus artistas del último mes");
             cards(ui, true, true);
         }
+        View::Profile => {
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(160.0), Sense::hover());
+                block(ui, r, 80.0);
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    ui.add_space(28.0);
+                    line(ui, 280.0, 42.0);
+                    line(ui, 210.0, 16.0);
+                });
+            });
+            section(ui, "Lo que más escuchas");
+            ui.add_space(40.0);
+            cards(ui, true, true);
+            ui.add_space(SHELF_BAR);
+            rows(ui, Some(5), true, true);
+        }
         View::Artist(_) => {
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(160.0), Sense::hover());
@@ -207,8 +224,18 @@ pub fn dj(ui: &mut Ui) {
 pub fn search(ui: &mut Ui, tab: SearchTab) {
     fixed(ui, |ui| match tab {
         SearchTab::All => {
-            section(ui, "Canciones");
-            rows(ui, Some(5), true, true);
+            crate::views::best_layout(
+                ui,
+                |ui| {
+                    section(ui, "Resultado principal");
+                    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), best_height(ui)), Sense::hover());
+                    block(ui, r, 10.0);
+                },
+                |ui| {
+                    section(ui, "Canciones");
+                    rows(ui, Some(4), true, true);
+                },
+            );
             section(ui, "Artistas");
             cards(ui, true, true);
             ui.add_space(SHELF_BAR);

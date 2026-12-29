@@ -10,7 +10,7 @@ Sin Electron: un solo `.exe` pequeño.
 
 ## Qué hace
 
-Biblioteca, búsqueda, playlists (crear, editar, ordenar), podcasts, cola, dispositivos, ecualizador, temporizador,
+Biblioteca, búsqueda, perfil, playlists (crear, editar, ordenar, carpetas), podcasts, cola, dispositivos, ecualizador, temporizador,
 teclas multimedia y minirreproductor. La lista completa, con lo que Spotify no permite, está en
 [docs/COMPARATIVA.md](docs/COMPARATIVA.md).
 
@@ -38,12 +38,15 @@ MicroMusic (Rust + egui)
 | `src/config.rs` | Guarda ajustes y tokens en `%APPDATA%\MicroMusic`. |
 | `src/skeleton.rs` | Siluetas mientras carga y pantalla de error. |
 | `src/dj.rs` | El DJ: mezcla por bloques lo que te gusta con artistas parecidos. |
+| `src/frame.rs` | La ventana sin barra de título, con los botones dentro de la app. |
 | `src/picture.rs` | Prepara la imagen de una playlist. |
+| `src/stats.rs` | Cuánto escuchas, por día y hora. Apagado por defecto y solo en este PC. |
+| `src/profile.rs` | Las pantallas de perfil y de estadísticas. |
 | `src/remote.rs` | Solo para pruebas: maneja la app desde fuera. No va en el instalador. |
 | `src/release.rs` | Avisa de versiones nuevas y las instala. |
 | `src/setup.rs` | Guía paso a paso de la primera vez. |
 | `instalador/` | Script del instalador de Windows. |
-| `src/themes.rs` | Las 13 paletas de colores y el cálculo de contraste. |
+| `src/themes.rs` | Las 20 paletas de colores y el cálculo de contraste. |
 | `src/nav.rs` | La barra lateral, normal o solo con iconos. |
 | `src/news.rs` | Lo que se cuenta al abrir la app tras actualizarla. Se rellena con cada versión. |
 | `src/settings.rs` | La pantalla de ajustes, con el ecualizador y sus presets. |
@@ -100,7 +103,8 @@ El reproductor se actualiza solo antes de caducar.
 
 ## Limitaciones conocidas (impuestas por Spotify en 2026)
 
-- Las playlists **que no son tuyas** no muestran su lista de canciones, pero se pueden reproducir enteras.
+- Algunas playlists **que no son tuyas** no muestran su lista de canciones, pero se pueden reproducir enteras.
+- Las **estadísticas** están apagadas: las normas de Spotify para desarrolladores no permiten llevar estadísticas de uso. Activarlas es decisión de cada persona.
 - No hay Explorar / categorías / novedades / top de un artista (Spotify retiró esos endpoints).
 - Máximo 5 usuarios por app de desarrollador: pensado para uso personal.
 - No funciona con cuentas Free.

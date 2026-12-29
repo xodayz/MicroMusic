@@ -6,8 +6,8 @@ use crate::settings::name_of;
 use crate::skeleton;
 use crate::themes::{mix, th, GLOW};
 use crate::views::{
-    bold, chip_sized, cover, cover_play, ic, icon_at, icon_button, icon_font, link_menu, logo, muted, nav, new_playlist, reveal, text, text_bold, Action,
-    Actions, DragTrack,
+    bold, chip_sized, cover, cover_play, drag_label, ic, icon_at, icon_button, icon_font, link_menu, logo, muted, nav, new_playlist, reveal, text, text_bold,
+    Action, Actions, DragPlaylist, DragTrack,
 };
 use egui::{pos2, vec2, Align, Align2, Color32, CursorIcon, Layout, Rect, Response, ScrollArea, Sense, Stroke, Ui, UiBuilder, Vec2};
 
@@ -228,7 +228,7 @@ fn menu(app: &mut MicroMusicApp, ui: &mut Ui, fold: Fold, actions: &mut Actions)
     fade_line(ui);
 }
 
-/// Tu nombre (con su menú) y los ajustes, siempre abajo.
+/// Tu nombre (abre tu perfil) y los ajustes, siempre abajo.
 fn account(app: &MicroMusicApp, ui: &mut Ui, fold: Fold, actions: &mut Actions) {
     ui.spacing_mut().item_spacing.y = 0.0;
     fade_line(ui);
@@ -256,32 +256,20 @@ fn account(app: &MicroMusicApp, ui: &mut Ui, fold: Fold, actions: &mut Actions) 
     let name = name_of(u);
     let hit = if small { Rect::from_center_size(face, Vec2::splat(34.0)) } else { Rect::from_min_max(r.min, pos2((gear.x - 18.0).max(face.x + 17.0), r.top() + 33.0)) };
     let resp = ui.interact(hit, ui.id().with("account"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-    if !small && resp.hovered() {
-        ui.painter().rect_filled(hit, 8.0, th().text.gamma_multiply(0.05));
+    let here = matches!(app.view, View::Profile | View::Stats);
+    if here || resp.hovered() {
+        ui.painter().rect_filled(hit, 8.0, th().text.gamma_multiply(if here { 0.09 } else { 0.05 }));
     }
-    ui.painter().circle_filled(face, 14.0, th().accent);
-    let first = name.chars().next().unwrap_or(' ').to_uppercase().to_string();
-    ui.painter().text(face, Align2::CENTER_CENTER, first, egui::FontId::new(14.0, egui::FontFamily::Name("bold".into())), th().on_accent);
+    crate::profile::avatar(ui, face, 28.0, u);
     if !small {
         text(ui, pos2(face.x + 24.0, face.y - 9.5), name, 14.0, fold.ink(th().text), fold.wide - 84.0);
     }
-    let id = ui.id().with("account-menu");
     if resp.clicked() {
-        ui.memory_mut(|m| m.toggle_popup(id));
+        actions.push(Action::Nav(View::Profile));
     }
-    let resp = if small { resp.on_hover_text(name) } else { resp };
-    egui::popup::popup_above_or_below_widget(ui, id, &resp, egui::AboveOrBelow::Above, egui::PopupCloseBehavior::CloseOnClick, |ui| {
-        ui.set_min_width(170.0);
-        ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-        ui.with_layout(Layout::top_down_justified(Align::LEFT), |ui| {
-            if ui.button("Ver perfil en Spotify").clicked() {
-                actions.push(Action::Open(format!("https://open.spotify.com/user/{}", u.id)));
-            }
-            if ui.button("Cerrar sesión").clicked() {
-                actions.push(Action::Logout);
-            }
-        });
-    });
+    if small {
+        resp.on_hover_text(name);
+    }
 }
 
 // ── Biblioteca ──
@@ -312,6 +300,31 @@ fn chips(app: &mut MicroMusicApp, ui: &mut Ui) {
     });
 }
 
+/// Lo que sale en la lista: carpetas, y playlists dentro o fuera de ellas.
+enum Entry<'a> {
+    Folder { at: usize, holds: Vec<&'a LibItem> },
+    Item { it: &'a LibItem, inside: bool },
+}
+
+/// Las carpetas van delante. Al buscar no se usan: importa encontrar, no dónde está.
+fn entries(app: &MicroMusicApp) -> Vec<Entry<'_>> {
+    let plain = |it| Entry::Item { it, inside: false };
+    let folders = &app.config.folders;
+    if folders.is_empty() || !app.lib_query.is_empty() || !matches!(app.lib_filter, LibFilter::All | LibFilter::Playlists) {
+        return items(app).into_iter().map(plain).collect();
+    }
+    let mut out = Vec::new();
+    for (at, f) in folders.iter().enumerate() {
+        let holds: Vec<&LibItem> = f.items.iter().filter_map(|u| app.library.iter().find(|i| i.uri == *u)).collect();
+        out.push(Entry::Folder { at, holds: holds.clone() });
+        if f.open {
+            out.extend(holds.into_iter().map(|it| Entry::Item { it, inside: true }));
+        }
+    }
+    out.extend(items(app).into_iter().filter(|i| !folders.iter().any(|f| f.items.contains(&i.uri))).map(plain));
+    out
+}
+
 pub(crate) fn items(app: &MicroMusicApp) -> Vec<&LibItem> {
     let q = fold(app.lib_query.trim());
     app.library
@@ -336,9 +349,23 @@ fn library_head(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
                 return;
             }
             ui.spacing_mut().item_spacing.x = 0.0;
-            if icon_button(ui, ic::ADD, 14.0, th().muted, "Nueva playlist (Ctrl+N)").clicked() {
-                actions.push(new_playlist());
+            let add = icon_button(ui, ic::ADD, 14.0, th().muted, "Crear");
+            let id = ui.id().with("add-menu");
+            if add.clicked() {
+                ui.memory_mut(|m| m.toggle_popup(id));
             }
+            egui::popup::popup_above_or_below_widget(ui, id, &add, egui::AboveOrBelow::Below, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                ui.set_min_width(150.0);
+                ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                ui.with_layout(Layout::top_down_justified(Align::LEFT), |ui| {
+                    if ui.button("Nueva playlist").clicked() {
+                        actions.push(new_playlist());
+                    }
+                    if ui.button("Nueva carpeta").clicked() {
+                        actions.push(new_folder(None));
+                    }
+                });
+            });
             let color = if filtering { th().accent } else { th().muted };
             if icon_button(ui, ic::SEARCH, 13.0, color, "Buscar en tu biblioteca").clicked() {
                 filtering = !filtering;
@@ -410,22 +437,103 @@ fn library(app: &mut MicroMusicApp, ui: &mut Ui, fold: Fold, actions: &mut Actio
         }
         return;
     }
-    let list = items(app);
+    let list = entries(app);
     if list.is_empty() && !app.lib_query.is_empty() {
         ui.label(muted("Sin resultados."));
     }
     ui.spacing_mut().item_spacing.y = 0.0;
     ScrollArea::vertical().auto_shrink([false, false]).drag_to_scroll(false).show_rows(ui, 52.0, list.len(), |ui, range| {
-        for i in range {
-            library_row(app, ui, list[i], fold, actions);
+        for e in &list[range] {
+            match e {
+                Entry::Folder { at, holds } => folder_row(app, ui, *at, holds, fold, actions),
+                Entry::Item { it, inside } => library_row(app, ui, it, *inside, fold, actions),
+            }
         }
     });
     reveal(ui, "sidebar", area, true, th().sidebar);
 }
 
-fn library_row(app: &MicroMusicApp, ui: &mut Ui, it: &LibItem, fold: Fold, actions: &mut Actions) {
-    let small = fold.small();
+fn new_folder(add: Option<String>) -> Action {
+    Action::Dialog(Dialog::Folder { at: None, name: String::new(), add })
+}
+
+/// Una carpeta: pulsarla la abre o la cierra, y se le pueden soltar playlists encima.
+fn folder_row(app: &MicroMusicApp, ui: &mut Ui, at: usize, holds: &[&LibItem], fold: Fold, actions: &mut Actions) {
+    let f = &app.config.folders[at];
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, f.open, &f.name));
+    if resp.dnd_hover_payload::<DragPlaylist>().is_some() {
+        ui.painter().rect_stroke(rect.shrink(1.0), 6.0, Stroke::new(2.0_f32, th().accent), egui::StrokeKind::Inside);
+    }
+    if let Some(d) = resp.dnd_release_payload::<DragPlaylist>() {
+        actions.push(Action::MoveToFolder(d.0.clone(), Some(at)));
+    }
+    if resp.hovered() || resp.has_focus() {
+        ui.painter().rect_filled(rect, 8.0, th().text.gamma_multiply(0.05));
+    }
+    let x = rect.left() + fold.to_center(26.0);
+    let img = Rect::from_center_size(pos2(x, rect.center().y), Vec2::splat(40.0));
+    // Cerrada, avisa de que lo que suena está dentro.
+    let playing = !f.open && holds.iter().any(|i| i.uri == app.now.context_uri);
+    let color = if playing { th().playing } else { th().text };
+    ui.painter().rect_filled(img, 4.0, th().selected);
+    ui.painter().text(img.center(), Align2::CENTER_CENTER, ic::FOLDER, icon_font(17.0), color);
+    if fold.words() > 0.0 {
+        let w = fold.wide - 90.0;
+        text(ui, pos2(x + 30.0, rect.top() + 8.0), &f.name, 14.0, fold.ink(color), w);
+        let count = if holds.len() == 1 { "1 playlist".to_owned() } else { format!("{} playlists", holds.len()) };
+        text(ui, pos2(x + 30.0, rect.top() + 28.0), &count, 12.0, fold.ink(th().muted), w);
+        let arrow = if f.open { ic::CHEVRON_DOWN } else { ic::CHEVRON };
+        ui.painter().text(pos2(rect.right() - 14.0, rect.center().y), Align2::CENTER_CENTER, arrow, icon_font(10.0), fold.ink(th().muted));
+    }
+    if resp.clicked() {
+        actions.push(Action::ToggleFolder(at));
+    }
+    let resp = if fold.small() { resp.on_hover_text(&f.name) } else { resp };
+    resp.on_hover_cursor(CursorIcon::PointingHand).context_menu(|ui| {
+        if ui.button("Cambiar nombre…").clicked() {
+            actions.push(Action::Dialog(Dialog::Folder { at: Some(at), name: f.name.clone(), add: None }));
+            ui.close_menu();
+        }
+        if ui.button("Quitar carpeta").on_hover_text("Las playlists no se borran").clicked() {
+            actions.push(Action::RemoveFolder(at));
+            ui.close_menu();
+        }
+    });
+}
+
+/// Elegir carpeta para una playlist.
+fn folder_menu(app: &MicroMusicApp, ui: &mut Ui, uri: &str, actions: &mut Actions) {
+    let folders = &app.config.folders;
+    let current = folders.iter().position(|f| f.items.iter().any(|u| u == uri));
+    ui.menu_button("Mover a una carpeta", |ui| {
+        ui.set_min_width(170.0);
+        if ui.button("Nueva carpeta…").clicked() {
+            actions.push(new_folder(Some(uri.to_owned())));
+            ui.close_menu();
+        }
+        for (i, f) in folders.iter().enumerate().filter(|(i, _)| Some(*i) != current) {
+            if ui.button(&f.name).clicked() {
+                actions.push(Action::MoveToFolder(uri.to_owned(), Some(i)));
+                ui.close_menu();
+            }
+        }
+    });
+    if current.is_some() && ui.button("Sacar de la carpeta").clicked() {
+        actions.push(Action::MoveToFolder(uri.to_owned(), None));
+        ui.close_menu();
+    }
+}
+
+fn library_row(app: &MicroMusicApp, ui: &mut Ui, it: &LibItem, inside: bool, fold: Fold, actions: &mut Actions) {
+    let small = fold.small();
+    let playlist = it.filter == LibFilter::Playlists;
+    let sense = if playlist { Sense::click_and_drag() } else { Sense::click() };
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), sense);
+    if playlist {
+        resp.dnd_set_drag_payload(DragPlaylist(it.uri.clone()));
+        drag_label(ui, &resp, &it.title);
+    }
     let selected = View::from_uri(&it.uri).is_some_and(|v| v == app.view);
     let playing = !it.uri.is_empty() && it.uri == app.now.context_uri;
     if let Some(id) = &it.editable_id {
@@ -439,8 +547,9 @@ fn library_row(app: &MicroMusicApp, ui: &mut Ui, it: &LibItem, fold: Fold, actio
     if selected || resp.hovered() {
         ui.painter().rect_filled(rect, 8.0, th().text.gamma_multiply(if selected { 0.09 } else { 0.05 }));
     }
-    let x = rect.left() + fold.to_center(26.0);
-    let img = Rect::from_center_size(pos2(x, rect.center().y), Vec2::splat(40.0));
+    let indent = if inside { 14.0 } else { 0.0 };
+    let x = rect.left() + fold.to_center(26.0 + indent);
+    let img = Rect::from_center_size(pos2(x, rect.center().y), Vec2::splat(if inside { 36.0 } else { 40.0 }));
     cover(ui, img, it.image.as_deref(), if it.filter == LibFilter::Artists { 20.0 } else { 4.0 }, lib_icon(it.filter));
     // Encogida, la portada es lo único que se ve: pulsarla abre, como en el resto.
     let over_play = !small && ui.rect_contains_pointer(rect) && it.filter != LibFilter::Shows && cover_play(ui, img, app, &it.uri, actions);
@@ -448,7 +557,7 @@ fn library_row(app: &MicroMusicApp, ui: &mut Ui, it: &LibItem, fold: Fold, actio
         ui.painter().rect_stroke(img.expand(2.0), 6.0, Stroke::new(2.0_f32, th().playing.gamma_multiply(fold.t)), egui::StrokeKind::Outside);
     }
     if fold.words() > 0.0 {
-        let w = fold.wide - 66.0;
+        let w = fold.wide - 66.0 - indent;
         text(ui, pos2(x + 30.0, rect.top() + 8.0), &it.title, 14.0, fold.ink(if playing { th().playing } else { th().text }), w);
         text(ui, pos2(x + 30.0, rect.top() + 28.0), &it.subtitle, 12.0, fold.ink(th().muted), w);
     }
@@ -468,6 +577,9 @@ fn library_row(app: &MicroMusicApp, ui: &mut Ui, it: &LibItem, fold: Fold, actio
                     ui.close_menu();
                 }
             }
+        }
+        if playlist {
+            folder_menu(app, ui, &it.uri, actions);
         }
         link_menu(ui, &it.uri, actions);
         ui.separator();

@@ -142,6 +142,11 @@ impl SoloistCommand {
 pub struct Soloist {
     child: Child,
     commands: Sender<SoloistCommand>,
+    started: Instant,
+    /// Ha pedido la salida de audio para él solo.
+    pub exclusive: bool,
+    /// Esta versión sabe usar la salida en exclusiva.
+    pub can_exclusive: bool,
 }
 
 pub fn data_dir() -> PathBuf {
@@ -160,6 +165,7 @@ impl Soloist {
         api_key: &str,
         device_name: &str,
         normalization: &str,
+        exclusive: bool,
         events: Sender<SoloistEvent>,
         on_event: impl Fn() + Send + 'static,
     ) -> Result<Self> {
@@ -186,9 +192,14 @@ impl Soloist {
             .stdin(Stdio::null())
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log));
-        // Las versiones antiguas no conocen esta opción y se cerrarían al arrancar.
-        if normalization != "auto" && version(exe).is_some_and(|v| v >= (2, 1)) {
+        // Las versiones antiguas no conocen estas opciones y se cerrarían al arrancar.
+        let modern = version(exe).is_some_and(|v| v >= (2, 1));
+        if normalization != "auto" && modern {
             cmd.arg("--volume-normalization").arg(normalization);
+        }
+        let exclusive = exclusive && modern;
+        if exclusive {
+            cmd.arg("--exclusive");
         }
         hide_window(&mut cmd);
         let child = cmd
@@ -212,7 +223,12 @@ impl Soloist {
             let _ = events.send(SoloistEvent::Stopped(reason));
             on_event();
         })?;
-        Ok(Self { child, commands: tx })
+        Ok(Self { child, commands: tx, started: Instant::now(), exclusive, can_exclusive: modern })
+    }
+
+    /// Se cerró nada más arrancar pidiendo la salida en exclusiva: seguramente fue por eso.
+    pub fn exclusive_failed(&self, code: i32) -> bool {
+        self.exclusive && code != 10 && self.started.elapsed() < Duration::from_secs(20)
     }
 
     pub fn pid(&self) -> u32 {

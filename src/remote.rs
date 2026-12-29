@@ -10,6 +10,8 @@ thread_local! {
     static AT: Cell<Option<Pos2>> = const { Cell::new(None) };
     /// Frames que faltan para pulsar y soltar.
     static CLICK: Cell<u8> = const { Cell::new(0) };
+    /// El clic es con el botón derecho.
+    static RIGHT: Cell<bool> = const { Cell::new(false) };
     /// Sin repintar de más, para medir el consumo real.
     static CALM: Cell<bool> = const { Cell::new(false) };
 }
@@ -25,9 +27,10 @@ pub fn hook(ctx: &egui::Context, raw: &mut RawInput) {
             let (verb, rest) = order.trim().split_once(' ').unwrap_or_default();
             let mut n = rest.split(' ').filter_map(|n| n.parse::<f32>().ok());
             match verb {
-                "mover" | "clic" => {
+                "mover" | "clic" | "derecho" => {
+                    RIGHT.set(verb == "derecho");
                     AT.set(n.next().zip(n.next()).map(|(x, y)| pos2(x, y)));
-                    CLICK.set(if verb == "clic" { 3 } else { 0 });
+                    CLICK.set(if verb == "mover" { 0 } else { 3 });
                 }
                 "pulsar" | "levantar" => {
                     let at = n.next().zip(n.next()).map(|(x, y)| pos2(x, y));
@@ -58,7 +61,8 @@ pub fn hook(ctx: &egui::Context, raw: &mut RawInput) {
     raw.events.push(Event::PointerMoved(pos));
     let step = CLICK.get();
     if step == 2 || step == 1 {
-        raw.events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed: step == 2, modifiers: Modifiers::NONE });
+        let button = if RIGHT.get() { PointerButton::Secondary } else { PointerButton::Primary };
+        raw.events.push(Event::PointerButton { pos, button, pressed: step == 2, modifiers: Modifiers::NONE });
     }
     CLICK.set(step.saturating_sub(1));
 }

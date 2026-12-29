@@ -19,6 +19,40 @@ pub struct New {
 
 /// De la más nueva a la más antigua.
 const NEWS: &[(&str, &[New])] = &[(
+    "0.6.0",
+    &[
+        New {
+            icon: ic::PERSON,
+            title: "Perfil",
+            what: "Tus playlists, los artistas que sigues y lo que más escuchas.",
+            how: "Pulsa tu nombre, abajo en la barra lateral.",
+        },
+        New {
+            icon: ic::STATS,
+            title: "Estadísticas",
+            what: "Minutos, racha de días y horas favoritas. Están apagadas hasta que las actives.",
+            how: "En tu perfil, pulsa «Estadísticas».",
+        },
+        New {
+            icon: ic::FOLDER,
+            title: "Carpetas de playlists",
+            what: "Agrupa tus playlists. Solo se ven en MicroMusic.",
+            how: "Clic derecho en una playlist, o el «+» de tu biblioteca.",
+        },
+        New {
+            icon: ic::SEARCH,
+            title: "Resultado principal",
+            what: "Lo que mejor encaja con tu búsqueda sale arriba, en grande.",
+            how: "Pulsa este icono y busca cualquier cosa.",
+        },
+        New {
+            icon: ic::SPEAKER,
+            title: "Modo de audio exclusivo",
+            what: "La música va directa a tu salida de audio, sin mezclarse con otros programas.",
+            how: "Ajustes, en el apartado Reproductor.",
+        },
+    ],
+), (
     "0.5.0",
     &[
         New {

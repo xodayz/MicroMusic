@@ -14,7 +14,7 @@
 | Aleatorio, repetir lista, repetir canción | Sí | |
 | Volumen y silenciar | Sí | También con la rueda sobre la barra |
 | Igualar volumen entre canciones | Sí | Ajustes → Reproductor |
-| Paletas de colores (Spotify no tiene) | Sí | Ajustes → Apariencia, 13 a elegir |
+| Paletas de colores (Spotify no tiene) | Sí | Ajustes → Apariencia, 20 a elegir |
 | Cola: ver, añadir y saltar a una canción | Sí | |
 | Cola: reordenar o quitar canciones | No | Spotify no ofrece esa orden |
 | Historial de lo que acaba de sonar | Sí | Al final del panel de cola |
@@ -24,6 +24,7 @@
 | Vista ampliada, minirreproductor, pantalla completa | Sí | |
 | Elegir calidad de audio | No | La decide Spotify; se muestra en la vista ampliada cuando informa de ella |
 | Ecualizador | Sí | 10 bandas y 5 presets, solo para lo que suena en este PC |
+| Modo de audio exclusivo | Sí | Ajustes → Reproductor; con Soloist 2.1 o posterior. El ecualizador no actúa |
 | Crossfade, velocidad de podcasts | No | Soloist no los tiene |
 | Descargas sin conexión | No | Prohibido a terceros |
 
@@ -37,16 +38,19 @@
 | Añadir canciones (menú o arrastrando) y quitarlas | Sí | Igual |
 | Reordenar canciones arrastrando | Sí | Solo en playlists tuyas, sin filtro ni orden |
 | Buscar y ordenar dentro de una lista | Sí | |
-| Ver las canciones de playlists ajenas | Parcial | Solo si colaboras en ellas; las demás se pueden reproducir enteras |
+| Ver las canciones de playlists ajenas | Parcial | Las que Spotify deja ver desde diciembre de 2026; las demás se pueden reproducir enteras |
 | Cambiar la portada de una playlist | Sí | JPG, PNG o WebP; se recorta y se comprime sola |
-| Carpetas de playlists | No | No están disponibles para apps externas |
+| Carpetas de playlists | Sí | Propias de MicroMusic: Spotify no comparte las suyas |
 
 ## Descubrir
 
 | Función | Estado | Detalle |
 |---|---|---|
 | Búsqueda por canciones, artistas, álbumes, playlists, podcasts y episodios | Sí | |
+| Resultado principal de la búsqueda | Sí | |
 | Búsquedas recientes | Sí | |
+| Perfil: tus playlists, artistas que sigues y lo que más escuchas | Sí | Sin seguidores ni perfiles de otros; se edita en Spotify |
+| Minutos, racha y horas favoritas (Spotify no los enseña) | Sí | Apagado por defecto; se guarda solo en el PC |
 | Escuchado hace poco | Sí | |
 | Lo que más escuchas (mes, 6 meses, año) | Sí | Necesita renovar el acceso una vez |
 | Ficha de artista y seguirlo | Sí | |

@@ -144,7 +144,8 @@ fn field(ui: &mut Ui, title: &str, value: &mut String, secret: bool) {
 fn general(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
     group(ui, "Cuenta", |ui| match (&app.user, app.login_pending) {
         (Some(u), false) => {
-            row(ui, name_of(u), "Conectado a Spotify", |ui| {
+            let counted = !app.stats.is_empty();
+            row(ui, name_of(u), if counted { "Al cerrar sesión se borran tus estadísticas." } else { "Conectado a Spotify" }, |ui| {
                 if ui.button("Cerrar sesión").clicked() {
                     actions.push(Action::Logout);
                 }
@@ -290,7 +291,7 @@ fn player(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
         }
     });
 
-    group(ui, "Volumen", |ui| {
+    group(ui, "Sonido", |ui| {
         row(ui, "Igualar entre canciones", "", |ui| {
             let label = |n: &str| match n {
                 "off" => "Desactivado",
@@ -309,6 +310,15 @@ fn player(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
                 actions.push(Action::SaveSettings);
             }
         });
+        divider(ui);
+        if app.soloist.as_ref().is_some_and(|s| !s.can_exclusive) {
+            row(ui, "Modo exclusivo", "Necesita un reproductor más nuevo: pulsa «Actualizar», arriba.", |_| {});
+            return;
+        }
+        let mut on = app.config.exclusive;
+        if toggle(ui, &mut on, "Modo exclusivo", "Los demás programas se quedan sin sonido y el ecualizador no actúa.") {
+            actions.push(Action::Exclusive(on));
+        }
     });
 }
 
@@ -421,7 +431,10 @@ fn tuning(app: &mut MicroMusicApp, ui: &mut Ui, name: &str, height: f32) -> bool
     if toggle(ui, &mut app.config.eq_on, name, "Cambia solo lo que suena en este PC.") {
         save = true;
     }
-    if app.config.eq_on && app.audio.status() == Status::Failed {
+    if app.config.eq_on && app.is_exclusive() {
+        ui.label("No actúa mientras el modo exclusivo esté activado, en Ajustes › Reproductor.");
+        ui.add_space(10.0);
+    } else if app.config.eq_on && app.audio.status() == Status::Failed {
         ui.label("Windows no deja ecualizar el reproductor en este equipo. La música sigue sonando normal.");
         ui.add_space(10.0);
     }

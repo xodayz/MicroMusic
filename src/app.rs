@@ -8,7 +8,7 @@
 
 use crate::api::{self, AlbumRef, Api, Artist, Device, Playlist, SearchResults, Show, Track, User};
 use crate::auth;
-use crate::config::{Config, Tokens};
+use crate::config::{move_to_folder, Config, Folder, Tokens};
 use crate::dj::{self, Block};
 use crate::media::{Media, MediaKey};
 use crate::taskbar::Taskbar;
@@ -17,6 +17,7 @@ use crate::release::Release;
 use crate::audio::Audio;
 use crate::soloist::{self, Entity, Soloist, SoloistCommand, SoloistEvent};
 use crate::setup::Setup;
+use crate::stats::{self, Span, Stats};
 use crate::updater;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -40,6 +41,8 @@ pub enum View {
     Album(String),
     Artist(String),
     Show(String),
+    Profile,
+    Stats,
     Settings,
 }
 
@@ -96,6 +99,7 @@ pub enum Content {
     Tracks(TrackList),
     Artist { artist: Artist, popular: Vec<Track>, albums: Vec<AlbumRef> },
     Home { recent: Vec<Track>, top_tracks: Vec<Track>, top_artists: Vec<Artist> },
+    Profile { top_tracks: Vec<Track>, top_artists: Vec<Artist> },
     Failed(String),
 }
 
@@ -152,6 +156,8 @@ pub struct LibItem {
     pub uri: String,
     /// Playlist propia: se le pueden añadir canciones.
     pub editable_id: Option<String>,
+    /// En las playlists creadas por ti, si se ven en tu perfil.
+    pub own: Option<bool>,
 }
 
 #[derive(Default)]
@@ -216,6 +222,9 @@ impl Dj {
 pub enum Dialog {
     Playlist(PlaylistForm),
     DeletePlaylist { uri: String, name: String },
+    /// Crear (`at` vacío) o renombrar una carpeta; `add`, la playlist que se mete al crearla.
+    Folder { at: Option<usize>, name: String, add: Option<String> },
+    ClearStats,
     /// Lo nuevo, después de actualizar.
     News(Vec<&'static crate::news::New>),
 }
@@ -470,6 +479,8 @@ pub struct MicroMusicApp {
     pub(crate) lib_filter: LibFilter,
     pub(crate) lib_query: String,
     pub(crate) top_range: &'static str,
+    pub(crate) stats: Stats,
+    pub(crate) stats_span: Span,
 
     pub(crate) filter: String,
     pub(crate) sort: Sort,
@@ -567,7 +578,10 @@ impl MicroMusicApp {
             last_check: None,
             update_failed_at: None,
             media: Media::new(cc),
-            taskbar: Taskbar::new(cc),
+            taskbar: {
+                crate::frame::install(cc);
+                Taskbar::new(cc)
+            },
             view: View::Home,
             history: Vec::new(),
             forward: Vec::new(),
@@ -584,6 +598,8 @@ impl MicroMusicApp {
             lib_filter: LibFilter::All,
             lib_query: String::new(),
             top_range: "short_term",
+            stats: Stats::load(),
+            stats_span: Span::Week,
             filter: String::new(),
             sort: Sort::Default,
             sort_desc: false,
@@ -779,8 +795,61 @@ impl MicroMusicApp {
 
     pub(crate) fn logout(&mut self) {
         Tokens::delete();
+        self.clear_stats();
         self.close_session();
         self.notify("Sesión cerrada", false);
+    }
+
+    /// Borra lo apuntado y deja de contar.
+    pub(crate) fn clear_stats(&mut self) {
+        self.stats.clear();
+        if self.config.stats {
+            self.config.stats = false;
+            self.config.save();
+        }
+    }
+
+    // ── Carpetas ──
+
+    pub(crate) fn move_to_folder(&mut self, uri: &str, to: Option<usize>) {
+        move_to_folder(&mut self.config.folders, uri, to);
+        self.config.save();
+    }
+
+    pub(crate) fn toggle_folder(&mut self, i: usize) {
+        if let Some(f) = self.config.folders.get_mut(i) {
+            f.open = !f.open;
+            self.config.save();
+        }
+    }
+
+    pub(crate) fn remove_folder(&mut self, i: usize) {
+        if i < self.config.folders.len() {
+            self.config.folders.remove(i);
+            self.config.save();
+        }
+    }
+
+    pub(crate) fn save_folder_dialog(&mut self) {
+        let Some(Dialog::Folder { at, name, add }) = self.dialog.take() else { return };
+        let name = name.trim().to_owned();
+        let folders = &mut self.config.folders;
+        match at {
+            _ if name.is_empty() => return,
+            Some(i) => {
+                if let Some(f) = folders.get_mut(i) {
+                    f.name = name;
+                }
+            }
+            None => {
+                folders.push(Folder { name, items: Vec::new(), open: true });
+                if let Some(uri) = add {
+                    let last = folders.len() - 1;
+                    move_to_folder(folders, &uri, Some(last));
+                }
+            }
+        }
+        self.config.save();
     }
 
     fn close_session(&mut self) {
@@ -855,6 +924,7 @@ impl MicroMusicApp {
                 subtitle: format!("Playlist · {detail}"),
                 image: api::pick_image(&p.images, 64),
                 editable_id: (p.owner.id == me || p.collaborative).then(|| p.id.clone()),
+                own: (p.owner.id == me).then(|| p.public.unwrap_or(false)),
                 title: p.name,
                 uri: p.uri,
             });
@@ -867,6 +937,7 @@ impl MicroMusicApp {
                 title: a.name,
                 uri: a.uri,
                 editable_id: None,
+                own: None,
             });
         }
         for a in l.artists {
@@ -877,6 +948,7 @@ impl MicroMusicApp {
                 title: a.name,
                 uri: a.uri,
                 editable_id: None,
+                own: None,
             });
         }
         for s in l.shows {
@@ -887,6 +959,7 @@ impl MicroMusicApp {
                 title: s.name,
                 uri: s.uri,
                 editable_id: None,
+                own: None,
             });
         }
         for i in &items {
@@ -922,6 +995,7 @@ impl MicroMusicApp {
             self.config.soloist_api_key.trim(),
             &self.config.device_name,
             &self.config.normalization,
+            self.config.exclusive,
             tx,
             move || ctx.request_repaint(),
         ) {
@@ -929,6 +1003,7 @@ impl MicroMusicApp {
                 self.audio.attach(s.pid());
                 self.soloist = Some(s);
                 self.sol.message = "Arrancando…".into();
+                self.apply_eq();
             }
             Err(e) => {
                 self.sol.message = e.to_string();
@@ -945,7 +1020,12 @@ impl MicroMusicApp {
 
     /// Pasa al motor de sonido lo elegido en Ajustes.
     pub(crate) fn apply_eq(&self) {
-        self.audio.set_eq(self.config.eq_on.then_some(self.config.eq));
+        self.audio.set_eq((self.config.eq_on && !self.is_exclusive()).then_some(self.config.eq));
+    }
+
+    /// El reproductor tiene la salida para él solo: nadie más puede tocar su sonido.
+    pub(crate) fn is_exclusive(&self) -> bool {
+        self.soloist.as_ref().is_some_and(|s| s.exclusive)
     }
 
     /// ¿Sale (o saldrá al dar a reproducir) el sonido de este PC? Solo entonces hay nivel que
@@ -1304,8 +1384,8 @@ impl MicroMusicApp {
                         Ok(true) => {}
                         Ok(false) => {
                             list.note = Some(
-                                "Spotify solo deja ver aquí las canciones de tus propias playlists. \
-                                 Esta puedes reproducirla entera y ver lo que viene en la cola."
+                                "Spotify no deja ver las canciones de esta playlist, pero puedes \
+                                 reproducirla entera y ver en la cola lo que viene."
                                     .into(),
                             );
                             send(Msg::Content(seq, Content::Tracks(list)));
@@ -1397,7 +1477,21 @@ impl MicroMusicApp {
                     self.mix_dj();
                 }
             }
-            View::Library | View::Settings => self.loading = false,
+            View::Profile => {
+                let range = self.top_range;
+                self.spawn_view(seq, move |api| {
+                    let (tracks, artists) = std::thread::scope(|s| {
+                        let t = s.spawn(|| api.top_tracks(range));
+                        let artists = api.top_artists(range);
+                        (t.join().unwrap_or_else(|_| Err(anyhow::anyhow!("hilo interrumpido"))), artists)
+                    });
+                    match (tracks, artists) {
+                        (Ok(top_tracks), Ok(top_artists)) => Msg::Content(seq, Content::Profile { top_tracks, top_artists }),
+                        (Err(e), _) | (_, Err(e)) => Msg::LoadFailed(seq, e.to_string()),
+                    }
+                })
+            }
+            View::Library | View::Stats | View::Settings => self.loading = false,
         }
     }
 
@@ -2156,6 +2250,11 @@ impl MicroMusicApp {
                             self.home_cache = Some((Instant::now(), c.clone()));
                             self.loading = false;
                         }
+                        Content::Profile { top_tracks, top_artists } => {
+                            top_tracks.iter().for_each(|t| self.fonts_for(t));
+                            top_artists.iter().for_each(|a| crate::views::need_fonts(&self.ctx, &a.name));
+                            self.loading = false;
+                        }
                         Content::Artist { artist, .. } => {
                             crate::views::need_fonts(&self.ctx, &artist.name);
                             self.loading = false;
@@ -2403,13 +2502,24 @@ impl MicroMusicApp {
         }
         self.follow_dj();
         self.ask_saved();
+        if self.config.stats {
+            self.stats.tick(self.now.playing, Instant::now(), stats::local_now());
+        }
         if self.search_typed.is_some_and(|t| t.elapsed() >= Duration::from_millis(380)) {
             self.run_search();
         }
 
         // ¿Se cerró el proceso de Soloist? El código 10 significa que la versión caducó.
         if let Some(code) = self.soloist.as_mut().and_then(|s| s.exit_code()) {
+            let refused = self.soloist.as_ref().is_some_and(|s| s.exclusive_failed(code));
             self.soloist = None;
+            if refused {
+                self.config.exclusive = false;
+                self.config.save();
+                self.start_soloist();
+                self.notify("Tu salida de audio no permite el modo exclusivo. Lo hemos apagado.", true);
+                return;
+            }
             self.sol = SoloistStatus { message: format!("El reproductor se cerró (código {code})"), ..Default::default() };
             if code == 10 {
                 self.sol.days_left = Some(0);
@@ -2548,6 +2658,10 @@ fn plain_text(html: &str) -> String {
 }
 
 impl eframe::App for MicroMusicApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.stats.finish();
+    }
+
     #[cfg(feature = "pruebas")]
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         crate::remote::hook(ctx, raw);

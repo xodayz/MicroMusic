@@ -81,6 +81,7 @@ pub fn draw(app: &mut MicroMusicApp, ctx: &egui::Context) {
             logo(ui, r);
             ui.label(bold("MicroMusic", 17.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(crate::frame::reserved(ui.ctx()));
                 if (1..LAST).contains(&step) {
                     ui.label(muted(format!("Paso {step} de {}", LAST - 1)));
                 }

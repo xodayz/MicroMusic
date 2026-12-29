@@ -45,7 +45,7 @@ const fn rgb(c: u32) -> Color32 {
 }
 
 #[rustfmt::skip]
-pub const PALETTES: [Palette; 13] = [
+pub const PALETTES: [Palette; 20] = [
     Palette { id: "micromusic", name: "MicroMusic", light: false,
         bg: 0x15141c, sidebar: 0x0e0d14, accent: 0xa088ff, playing: 0xffb454 },
     Palette { id: "pink-salmon", name: "Pink Salmon · Scarpa Flow", light: false,
@@ -72,6 +72,21 @@ pub const PALETTES: [Palette; 13] = [
         bg: 0x353643, sidebar: 0x26262f, accent: 0x0dd4ad, playing: 0x31eac7 },
     Palette { id: "aquamarine", name: "Aquamarine Blue · Fuchsia Blue", light: false,
         bg: 0x2a1740, sidebar: 0x1d102d, accent: 0xa071d2, playing: 0x81edf2 },
+    // Sin tonos oscuros en el SVG: el fondo es su naranja más oscuro, bajado de luz.
+    Palette { id: "clementine", name: "Clementine · My Sin", light: false,
+        bg: 0x2e1804, sidebar: 0x201002, accent: 0xff982a, playing: 0xffbf33 },
+    Palette { id: "riptide", name: "Riptide · Red", light: true,
+        bg: 0xe8fbfa, sidebar: 0xc6efec, accent: 0xd90202, playing: 0x077a75 },
+    Palette { id: "cinnabar", name: "Cinnabar · Cape Cod", light: false,
+        bg: 0x393835, sidebar: 0x2a2927, accent: 0xfb6361, playing: 0xfb6361 },
+    Palette { id: "picton-blue", name: "Picton Blue · Purple Heart", light: false,
+        bg: 0x260a45, sidebar: 0x1a0631, accent: 0x16b6ff, playing: 0xa950f1 },
+    Palette { id: "hot-cinnamon", name: "Hot Cinnamon · Java", light: false,
+        bg: 0x07302d, sidebar: 0x05211f, accent: 0xf98a49, playing: 0x6ae3db },
+    Palette { id: "voodoo", name: "Voodoo · Viking", light: false,
+        bg: 0x422442, sidebar: 0x2f182f, accent: 0x4ec8dc, playing: 0x67dbed },
+    Palette { id: "fiery-orange", name: "Fiery Orange · Gondola", light: false,
+        bg: 0x2f0e17, sidebar: 0x23050b, accent: 0xc76a29, playing: 0xc76a29 },
 ];
 
 /// La paleta con ese id, o la original si no existe.

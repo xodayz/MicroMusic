@@ -41,6 +41,29 @@ pub struct Config {
     /// Lo que sube o baja cada banda, en dB.
     pub eq: Gains,
     pub eq_presets: Vec<EqPreset>,
+    /// Soloist se queda con la salida de audio para él solo (Soloist ≥ 2.1).
+    pub exclusive: bool,
+    /// Apuntar cuánto se escucha (ver `stats.rs`).
+    pub stats: bool,
+    /// Carpetas de playlists. Spotify no comparte las suyas: estas solo existen aquí.
+    pub folders: Vec<Folder>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Folder {
+    pub name: String,
+    /// URI de cada playlist. Cada una está como mucho en una carpeta.
+    pub items: Vec<String>,
+    pub open: bool,
+}
+
+/// Mete `uri` en la carpeta `to`, o la saca de la que esté si es `None`.
+pub fn move_to_folder(folders: &mut [Folder], uri: &str, to: Option<usize>) {
+    folders.iter_mut().for_each(|f| f.items.retain(|u| u != uri));
+    if let Some(f) = to.and_then(|i| folders.get_mut(i)) {
+        f.items.push(uri.to_owned());
+    }
 }
 
 /// Ajuste del ecualizador guardado por el usuario.
@@ -73,6 +96,9 @@ impl Default for Config {
             eq_on: false,
             eq: [0.0; 10],
             eq_presets: Vec::new(),
+            exclusive: false,
+            stats: false,
+            folders: Vec::new(),
         }
     }
 }
@@ -103,7 +129,7 @@ pub fn app_dir() -> PathBuf {
     dir
 }
 
-fn load_json<T: for<'de> Deserialize<'de> + Default>(name: &str) -> T {
+pub(crate) fn load_json<T: for<'de> Deserialize<'de> + Default>(name: &str) -> T {
     std::fs::read_to_string(app_dir().join(name))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -114,6 +140,17 @@ fn save_json<T: Serialize>(name: &str, value: &T) {
     if let Ok(s) = serde_json::to_string_pretty(value) {
         let _ = std::fs::write(app_dir().join(name), s);
     }
+}
+
+/// Sin sangrado ni saltos de línea, para lo que crece.
+pub(crate) fn save_compact<T: Serialize>(name: &str, value: &T) {
+    if let Ok(s) = serde_json::to_string(value) {
+        let _ = std::fs::write(app_dir().join(name), s);
+    }
+}
+
+pub(crate) fn remove_data(name: &str) {
+    let _ = std::fs::remove_file(app_dir().join(name));
 }
 
 impl Config {
@@ -134,7 +171,7 @@ impl Tokens {
         save_json("tokens.json", self);
     }
     pub fn delete() {
-        let _ = std::fs::remove_file(app_dir().join("tokens.json"));
+        remove_data("tokens.json");
     }
 }
 
@@ -150,4 +187,26 @@ pub fn now_millis() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_playlist_is_in_one_folder() {
+        let mut f = vec![Folder { name: "a".into(), ..Default::default() }, Folder { name: "b".into(), ..Default::default() }];
+        move_to_folder(&mut f, "x", Some(0));
+        move_to_folder(&mut f, "x", Some(1));
+        assert_eq!((f[0].items.len(), f[1].items.as_slice()), (0, ["x".to_owned()].as_slice()));
+        move_to_folder(&mut f, "x", None);
+        assert!(f.iter().all(|f| f.items.is_empty()));
+    }
+
+    /// Un archivo de una versión anterior no trae lo nuevo, pero conserva lo suyo.
+    #[test]
+    fn reads_older_settings() {
+        let c: Config = serde_json::from_str(r#"{"device_name":"Salón","eq_on":true}"#).unwrap();
+        assert_eq!((c.device_name.as_str(), c.eq_on, c.exclusive, c.stats, c.folders.len()), ("Salón", true, false, false, 0));
+    }
 }

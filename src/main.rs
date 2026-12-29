@@ -17,9 +17,11 @@
 //! - `taskbar` : botones en la vista previa de la barra de tareas.
 //! - `dj`      : mezcla por bloques con música conocida y parecida.
 //! - `picture` : prepara la imagen de una playlist.
+//! - `stats`   : cuánto escuchas, solo en este PC.
 //! - `app`     : estado y lógica de la aplicación.
 //! - `views`   : la interfaz gráfica (egui).
 //! - `nav`     : la barra lateral.
+//! - `profile` : tu perfil y tus estadísticas.
 //! - `settings`: la pantalla de ajustes, con el ecualizador.
 //! - `vinyl`   : el disco y el vúmetro de la vista grande.
 
@@ -31,11 +33,13 @@ mod auth;
 mod config;
 mod covers;
 mod dj;
+mod frame;
 mod mdns;
 mod media;
 mod nav;
 mod news;
 mod picture;
+mod profile;
 mod release;
 #[cfg(feature = "pruebas")]
 mod remote;
@@ -43,6 +47,7 @@ mod settings;
 mod setup;
 mod skeleton;
 mod soloist;
+mod stats;
 mod taskbar;
 mod themes;
 mod updater;

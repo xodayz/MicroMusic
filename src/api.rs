@@ -174,6 +174,7 @@ impl Playlist {
 pub struct User {
     pub id: String,
     pub display_name: Option<String>,
+    pub images: Option<Vec<Image>>,
 }
 
 #[derive(Deserialize, Clone, Debug, Default)]
@@ -214,6 +215,47 @@ pub struct SearchResults {
     pub playlists: Option<Paging<Option<Playlist>>>,
     pub shows: Option<Paging<Option<Show>>>,
     pub episodes: Option<Paging<Option<Track>>>,
+    /// Lo que mejor encaja, sea del tipo que sea.
+    #[serde(deserialize_with = "best_match", rename = "best_match")]
+    pub best: Option<Best>,
+}
+
+/// Resultado principal de una búsqueda.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Best {
+    pub title: String,
+    /// «Artista», «Canción · Nombre»…
+    pub detail: String,
+    pub image: Option<String>,
+    pub uri: String,
+}
+
+/// Si viene de una forma inesperada, la búsqueda sigue sin él.
+fn best_match<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Best>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(best_of(&v["items"][0]))
+}
+
+fn best_of(v: &serde_json::Value) -> Option<Best> {
+    let text = |v: &serde_json::Value| v.as_str().unwrap_or("").to_owned();
+    let (uri, title) = (text(&v["uri"]), text(&v["name"]));
+    let by = |v: &serde_json::Value| {
+        let names: Vec<&str> = v["artists"].as_array().into_iter().flatten().filter_map(|a| a["name"].as_str()).collect();
+        names.join(", ")
+    };
+    let (kind, who, images) = match uri.split(':').nth(1)? {
+        "track" => ("Canción", by(v), &v["album"]["images"]),
+        "album" => (if v["album_type"] == "single" { "Sencillo" } else { "Álbum" }, by(v), &v["images"]),
+        "artist" => ("Artista", String::new(), &v["images"]),
+        "playlist" => ("Playlist", text(&v["owner"]["display_name"]), &v["images"]),
+        "show" => ("Podcast", text(&v["publisher"]), &v["images"]),
+        "episode" => ("Episodio", String::new(), &v["images"]),
+        _ => return None,
+    };
+    let images: Option<Vec<Image>> = serde_json::from_value(images.clone()).ok();
+    let detail = if who.is_empty() { kind.to_owned() } else { format!("{kind} · {who}") };
+    let image = pick_image(&images, 200);
+    (!title.is_empty()).then_some(Best { title, detail, image, uri })
 }
 
 /// Elige la imagen más pequeña que tenga al menos `min` píxeles de ancho.
@@ -566,8 +608,8 @@ impl Api {
         self.get(&format!("/playlists/{id}"), &[("fields", fields)])
     }
 
-    /// Canciones de una playlist, página a página. Desde 2026 solo funciona con playlists
-    /// propias o colaborativas; para el resto devuelve `false`.
+    /// Canciones de una playlist, página a página. `false` si Spotify no deja verlas: le pasa
+    /// a algunas de otras personas y a las que hace el propio Spotify.
     pub fn playlist_tracks(&self, id: &str, f: &mut dyn FnMut(Vec<Track>, Option<u32>) -> bool) -> Result<bool> {
         #[derive(Deserialize, Default)]
         #[serde(default)]
@@ -700,8 +742,13 @@ impl Api {
 
     /// `types` separados por comas. Spotify devuelve como mucho 10 por tipo y página.
     pub fn search(&self, q: &str, types: &str, offset: usize) -> Result<SearchResults> {
-        let mut r: SearchResults =
-            self.get("/search", &[("q", q), ("type", types), ("limit", "10"), ("offset", &offset.to_string())])?;
+        let offset = offset.to_string();
+        let mut params = vec![("q", q), ("type", types), ("limit", "10"), ("offset", offset.as_str())];
+        // Solo tiene sentido al buscar de todo a la vez.
+        if types.contains(',') {
+            params.push(("best_match", "true"));
+        }
+        let mut r: SearchResults = self.get("/search", &params)?;
         if let Some(e) = &mut r.episodes {
             for t in e.items.iter_mut().flatten() {
                 *t = std::mem::take(t).with_show(None);
@@ -865,6 +912,19 @@ mod tests {
             let (api, hits) = server(vec![answer]);
             assert!(api.patient(|| true).me().unwrap_err().to_string().contains(text));
             assert_eq!(hits.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn best_match_never_breaks_a_search() {
+        let read = |best: &str| serde_json::from_str::<SearchResults>(&format!(r#"{{"tracks":{{"items":[{{"name":"a"}}]}}{best}}}"#)).unwrap();
+        let track = r#","best_match":{"items":[{"name":"Sol","uri":"spotify:track:1","artists":[{"name":"Lía"},{"name":"Teo"}],"album":{"images":[{"url":"u","width":640}]}}]}"#;
+        let b = read(track).best.unwrap();
+        assert_eq!((b.title.as_str(), b.detail.as_str(), b.image.as_deref()), ("Sol", "Canción · Lía, Teo", Some("u")));
+        // Sin él, vacío o con algo que no conocemos, el resto llega igual.
+        for odd in ["", r#","best_match":null"#, r#","best_match":{"items":[]}"#, r#","best_match":{"items":[{"name":"x","uri":"spotify:audiobook:1"}]}"#, r#","best_match":7"#] {
+            let r = read(odd);
+            assert_eq!((r.best, r.tracks.unwrap().items.len()), (None, 1), "{odd}");
         }
     }
 
