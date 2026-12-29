@@ -23,7 +23,6 @@ const SEEDS: usize = 3;
 #[derive(Clone, Debug, Default)]
 pub struct Block {
     pub title: String,
-    pub intro: String,
     pub tracks: Vec<Track>,
 }
 
@@ -59,9 +58,9 @@ pub fn mix(api: &Api, similar: bool, mut used: HashSet<String>) -> Result<Vec<Bl
     let now_uris: HashSet<&str> = now.iter().map(|t| t.uri.as_str()).collect();
     let forgotten: Vec<Track> = before.iter().filter(|t| !now_uris.contains(t.uri.as_str())).cloned().collect();
     let familiar = [
-        Block { title: "Lo que no paras de poner".into(), intro: "Empezamos con tus canciones del último mes.".into(), tracks: pick(rng, &now, &mut used) },
-        Block { title: "Hace tiempo que no suena".into(), intro: "Las escuchabas mucho y las tienes algo olvidadas.".into(), tracks: pick(rng, &forgotten, &mut used) },
-        Block { title: "De tus favoritas".into(), intro: "Sacadas al azar de las canciones que te gustan.".into(), tracks: pick(rng, &liked, &mut used) },
+        Block { title: "Tus canciones del último mes".into(), tracks: pick(rng, &now, &mut used) },
+        Block { title: "Las que escuchabas antes".into(), tracks: pick(rng, &forgotten, &mut used) },
+        Block { title: "Canciones que te gustan".into(), tracks: pick(rng, &liked, &mut used) },
     ];
 
     let mut seen = HashSet::new();
@@ -142,14 +141,13 @@ fn fresh_block(api: &Api, rng: &mut impl Rng, seed: &Artist, mut names: Vec<Stri
     }
     if tracks.len() >= 3 {
         return Block {
-            title: format!("Del estilo de {}", seed.name),
-            intro: format!("Si te gusta {}, puede que esto también.", seed.name),
+            title: format!("Parecido a {}", seed.name),
             tracks,
         };
     }
     let own: Vec<Track> = api.tracks_by(&seed.name).unwrap_or_default().into_iter().filter(|t| used.insert(t.uri.clone())).take(BLOCK - tracks.len()).collect();
     tracks.extend(own);
-    Block { title: format!("Alrededor de {}", seed.name), intro: format!("Un rato con {}, de lo que más escuchas.", seed.name), tracks }
+    Block { title: format!("Más de {}", seed.name), tracks }
 }
 
 /// Conocido, parecido, conocido, parecido…

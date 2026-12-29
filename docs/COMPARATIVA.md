@@ -13,8 +13,8 @@
 | Reproducir, pausar, anterior, siguiente, avanzar | Sí | El audio lo pone Soloist, el reproductor oficial de Spotify |
 | Aleatorio, repetir lista, repetir canción | Sí | |
 | Volumen y silenciar | Sí | También con la rueda sobre la barra |
-| Igualar volumen entre canciones | Sí | Ajustes → Reproductor de este PC |
-| Paletas de colores (Spotify no tiene) | Sí | Ajustes → Colores, 13 a elegir |
+| Igualar volumen entre canciones | Sí | Ajustes → Reproductor |
+| Paletas de colores (Spotify no tiene) | Sí | Ajustes → Apariencia, 13 a elegir |
 | Cola: ver, añadir y saltar a una canción | Sí | |
 | Cola: reordenar o quitar canciones | No | Spotify no ofrece esa orden |
 | Historial de lo que acaba de sonar | Sí | Al final del panel de cola |
@@ -23,7 +23,8 @@
 | Teclas multimedia y panel de Windows | Sí | |
 | Vista ampliada, minirreproductor, pantalla completa | Sí | |
 | Elegir calidad de audio | No | La decide Spotify; se muestra en la vista ampliada cuando informa de ella |
-| Crossfade, ecualizador, velocidad de podcasts | No | Soloist no los tiene |
+| Ecualizador | Sí | 10 bandas y 5 presets, solo para lo que suena en este PC |
+| Crossfade, velocidad de podcasts | No | Soloist no los tiene |
 | Descargas sin conexión | No | Prohibido a terceros |
 
 ## Biblioteca y playlists

@@ -14,6 +14,7 @@ use crate::media::{Media, MediaKey};
 use crate::taskbar::Taskbar;
 use crate::picture::{self, Picture};
 use crate::release::Release;
+use crate::audio::Audio;
 use crate::soloist::{self, Entity, Soloist, SoloistCommand, SoloistEvent};
 use crate::setup::Setup;
 use crate::updater;
@@ -215,6 +216,8 @@ impl Dj {
 pub enum Dialog {
     Playlist(PlaylistForm),
     DeletePlaylist { uri: String, name: String },
+    /// Lo nuevo, después de actualizar.
+    News(Vec<&'static crate::news::New>),
 }
 
 /// Actualización de la propia app.
@@ -431,6 +434,8 @@ pub struct MicroMusicApp {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     sol_rx: Option<Receiver<SoloistEvent>>,
+    /// Antes que `soloist`: al cerrar debe devolverle su volumen mientras aún existe.
+    pub(crate) audio: Audio,
     pub(crate) soloist: Option<Soloist>,
     pub(crate) sol: SoloistStatus,
     /// Id de Soloist en Spotify Connect, recordado para no preguntarlo en cada canción.
@@ -458,6 +463,10 @@ pub struct MicroMusicApp {
     pub(crate) library_loaded: bool,
     /// La biblioteca no llegó tras insistir.
     pub(crate) library_error: Option<String>,
+    /// Apartado abierto en Ajustes.
+    pub(crate) tab: crate::settings::Tab,
+    /// Nombre del preset que se está escribiendo.
+    pub(crate) eq_name: String,
     pub(crate) lib_filter: LibFilter,
     pub(crate) lib_query: String,
     pub(crate) top_range: &'static str,
@@ -547,6 +556,7 @@ impl MicroMusicApp {
             tx,
             rx,
             sol_rx: None,
+            audio: Audio::new(),
             soloist: None,
             sol: SoloistStatus::default(),
             sol_device: Arc::default(),
@@ -569,6 +579,8 @@ impl MicroMusicApp {
             library: Vec::new(),
             library_loaded: false,
             library_error: None,
+            tab: Default::default(),
+            eq_name: String::new(),
             lib_filter: LibFilter::All,
             lib_query: String::new(),
             top_range: "short_term",
@@ -615,6 +627,16 @@ impl MicroMusicApp {
             toast: None,
         };
 
+        app.apply_eq();
+        let news = crate::news::pending(&mut app.config);
+        if !news.is_empty() {
+            app.dialog = Some(Dialog::News(news));
+        }
+        // Pruebas: el sonido de otro programa en lugar del de Soloist.
+        #[cfg(feature = "pruebas")]
+        if let Some(pid) = std::env::var("MM_SONIDO").ok().and_then(|p| p.parse().ok()) {
+            app.audio.attach(pid);
+        }
         crate::release::clean();
         // Sesión guardada de una ejecución anterior.
         if let (Some(tokens), false) = (Tokens::load(), app.config.client_id.is_empty()) {
@@ -822,11 +844,15 @@ impl MicroMusicApp {
         let me = self.user_id().to_owned();
         let mut items = Vec::new();
         for p in l.playlists {
-            let owner = p.owner.display_name.clone().unwrap_or(p.owner.id.clone());
-            let count = p.total().map(|n| format!(" · {n}")).unwrap_or_default();
+            // De las tuyas interesa cuánto hay; de las demás, de quién son.
+            let detail = match p.total() {
+                Some(1) if p.owner.id == me => "1 canción".to_owned(),
+                Some(n) if p.owner.id == me => format!("{n} canciones"),
+                _ => p.owner.display_name.clone().unwrap_or(p.owner.id.clone()),
+            };
             items.push(LibItem {
                 filter: LibFilter::Playlists,
-                subtitle: format!("Playlist · {owner}{count}"),
+                subtitle: format!("Playlist · {detail}"),
                 image: api::pick_image(&p.images, 64),
                 editable_id: (p.owner.id == me || p.collaborative).then(|| p.id.clone()),
                 title: p.name,
@@ -875,6 +901,7 @@ impl MicroMusicApp {
     // ── Soloist ──
 
     pub(crate) fn start_soloist(&mut self) {
+        self.audio.detach();
         self.soloist = None;
         self.sol = SoloistStatus::default();
         if self.config.soloist_api_key.trim().is_empty() {
@@ -899,6 +926,7 @@ impl MicroMusicApp {
             move || ctx.request_repaint(),
         ) {
             Ok(s) => {
+                self.audio.attach(s.pid());
                 self.soloist = Some(s);
                 self.sol.message = "Arrancando…".into();
             }
@@ -910,8 +938,24 @@ impl MicroMusicApp {
     }
 
     pub(crate) fn stop_soloist(&mut self) {
+        self.audio.detach();
         self.soloist = None;
         self.sol = SoloistStatus { message: "Detenido".into(), ..Default::default() };
+    }
+
+    /// Pasa al motor de sonido lo elegido en Ajustes.
+    pub(crate) fn apply_eq(&self) {
+        self.audio.set_eq(self.config.eq_on.then_some(self.config.eq));
+    }
+
+    /// ¿Sale (o saldrá al dar a reproducir) el sonido de este PC? Solo entonces hay nivel que
+    /// enseñar.
+    pub(crate) fn plays_here(&self) -> bool {
+        #[cfg(feature = "pruebas")]
+        if std::env::var_os("MM_SONIDO").is_some() {
+            return true;
+        }
+        self.should_use_soloist()
     }
 
     /// Descarga la última versión oficial de Soloist y, al terminar, la instala y arranca.
@@ -1211,7 +1255,11 @@ impl MicroMusicApp {
                     seq,
                     Content::Tracks(TrackList {
                         title: "Tus episodios".into(),
-                        subtitle: format!("{} episodios guardados", tracks.len()),
+                        subtitle: match tracks.len() {
+                            0 => String::new(),
+                            1 => "1 episodio guardado".into(),
+                            n => format!("{n} episodios guardados"),
+                        },
                         kind: ListKind::Show,
                         tracks,
                         ..Default::default()
@@ -1668,8 +1716,9 @@ impl MicroMusicApp {
             let Some(at) = self.dj.find(&self.now.uri) else { return };
             self.dj.at = Some(at);
             if let Some((b, _)) = self.dj.block_of(at).filter(|(b, _)| Some(*b) != before) {
-                let b = &self.dj.blocks[b];
-                self.notify(format!("{} · {}", b.title, b.intro), false);
+                if self.view != View::Dj {
+                    self.notify(format!("Tu DJ: {}", self.dj.blocks[b].title), false);
+                }
             }
         }
         let Some(at) = self.dj.at else { return };
@@ -2404,8 +2453,13 @@ impl MicroMusicApp {
             || self.draft.soloist_api_key != self.config.soloist_api_key
             || self.draft.device_name != self.config.device_name
             || self.draft.normalization != self.config.normalization;
-        self.draft.recent_searches = self.config.recent_searches.clone();
-        self.config = self.draft.clone();
+        // Solo lo que se edita en borrador; el resto de ajustes se guarda al cambiarlo.
+        let d = self.draft.clone();
+        self.config.soloist_path = d.soloist_path;
+        self.config.soloist_api_key = d.soloist_api_key;
+        self.config.device_name = d.device_name;
+        self.config.normalization = d.normalization;
+        self.config.client_id = d.client_id;
         self.config.save();
         self.notify("Ajustes guardados", false);
         if restart {
@@ -2417,23 +2471,40 @@ impl MicroMusicApp {
     }
 }
 
+/// En minúsculas y sin tildes, para que «cod» encuentre «Código».
+pub(crate) fn fold(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'á' | 'à' | 'ä' | 'â' | 'ã' => 'a',
+            'é' | 'è' | 'ë' | 'ê' => 'e',
+            'í' | 'ì' | 'ï' | 'î' => 'i',
+            'ó' | 'ò' | 'ö' | 'ô' | 'õ' => 'o',
+            'ú' | 'ù' | 'ü' | 'û' => 'u',
+            'ñ' => 'n',
+            'ç' => 'c',
+            c => c,
+        })
+        .collect()
+}
+
 /// Filtra y ordena una lista; devuelve los índices originales.
 fn arrange(tracks: &[Track], filter: &str, sort: Sort, desc: bool) -> Vec<usize> {
-    let f = filter.trim().to_lowercase();
-    let album = |t: &Track| t.album.as_ref().map(|a| a.name.to_lowercase()).unwrap_or_default();
+    let f = fold(filter.trim());
+    let album = |t: &Track| t.album.as_ref().map(|a| fold(&a.name)).unwrap_or_default();
     let mut v: Vec<usize> = (0..tracks.len())
         .filter(|&i| {
             let t = &tracks[i];
             f.is_empty()
-                || t.name.to_lowercase().contains(&f)
-                || t.artists.iter().any(|a| a.name.to_lowercase().contains(&f))
+                || fold(&t.name).contains(&f)
+                || t.artists.iter().any(|a| fold(&a.name).contains(&f))
                 || album(t).contains(&f)
         })
         .collect();
     match sort {
         Sort::Default => {}
-        Sort::Title => v.sort_by_cached_key(|&i| tracks[i].name.to_lowercase()),
-        Sort::Artist => v.sort_by_cached_key(|&i| api::artist_names(&tracks[i].artists).to_lowercase()),
+        Sort::Title => v.sort_by_cached_key(|&i| fold(&tracks[i].name)),
+        Sort::Artist => v.sort_by_cached_key(|&i| fold(&api::artist_names(&tracks[i].artists))),
         Sort::Album => v.sort_by_cached_key(|&i| album(&tracks[i])),
         Sort::Duration => v.sort_by_key(|&i| tracks[i].duration_ms),
     }
@@ -2518,6 +2589,11 @@ mod tests {
         assert_eq!(arrange(&l, "ROMEO", Sort::Default, false), [0, 2]);
         assert_eq!(arrange(&l, "", Sort::Title, false), [1, 2, 0]);
         assert_eq!(arrange(&l, "", Sort::Duration, true), [0, 2, 1]);
+        let l = [t("Última guagua", "Juan Peña", 1), t("Zeta", "Ana", 2)];
+        assert_eq!(arrange(&l, "ultima", Sort::Default, false), [0]);
+        assert_eq!(arrange(&l, "Úl", Sort::Default, false), [0]);
+        assert_eq!(arrange(&l, "pena", Sort::Default, false), [0]);
+        assert_eq!(arrange(&l, "", Sort::Title, false), [0, 1]);
     }
 
     #[test]

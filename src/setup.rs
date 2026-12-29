@@ -6,7 +6,8 @@
 use crate::app::MicroMusicApp;
 use crate::auth::REDIRECT_URI;
 use crate::themes::{th, DANGER};
-use crate::views::{bold, logo, muted, palette_picker, primary_button};
+use crate::settings::palettes;
+use crate::views::{bold, logo, muted, primary_button};
 use egui::{pos2, vec2, Align, Align2, Color32, FontFamily, FontId, Layout, Painter, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
 use std::time::{Duration, Instant};
 
@@ -502,7 +503,8 @@ fn done(app: &mut MicroMusicApp, ui: &mut Ui) {
         ui.label("Falta emparejar este PC para que suene aquí; te lo recordaremos arriba. Mientras, elige tus colores:");
     }
     ui.add_space(10.0);
-    palette_picker(app, ui);
+    palettes(app, ui);
+    ui.add_space(8.0);
     ui.label(muted("Puedes cambiarlos cuando quieras en Ajustes. Allí también está esta guía por si la necesitas."));
 }
 

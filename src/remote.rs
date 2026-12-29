@@ -1,6 +1,6 @@
 //! Solo en las compilaciones de prueba (`--features pruebas`): maneja la app desde fuera.
 //! Lee órdenes de `orden.txt` en la carpeta de datos: `mover x y`, `clic x y`,
-//! `pulsar x y` (sin soltar hasta `levantar x y`), `escribir texto` o `soltar ruta`. El archivo se borra al cumplirlas.
+//! `pulsar x y` (sin soltar hasta `levantar x y`), `escribir texto`, `quieto 1`, `rueda y` o `soltar ruta`. El archivo se borra al cumplirlas.
 
 use egui::{pos2, Event, Modifiers, PointerButton, Pos2, RawInput};
 use std::cell::Cell;
@@ -10,10 +10,14 @@ thread_local! {
     static AT: Cell<Option<Pos2>> = const { Cell::new(None) };
     /// Frames que faltan para pulsar y soltar.
     static CLICK: Cell<u8> = const { Cell::new(0) };
+    /// Sin repintar de más, para medir el consumo real.
+    static CALM: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn hook(ctx: &egui::Context, raw: &mut RawInput) {
-    ctx.request_repaint_after(Duration::from_millis(15));
+    if !CALM.get() {
+        ctx.request_repaint_after(Duration::from_millis(15));
+    }
     let file = crate::config::app_dir().join("orden.txt");
     if CLICK.get() == 0 {
         if let Ok(order) = std::fs::read_to_string(&file) {
@@ -34,6 +38,15 @@ pub fn hook(ctx: &egui::Context, raw: &mut RawInput) {
                         return;
                     }
                 }
+                "quieto" => {
+                    CALM.set(rest == "1");
+                    AT.set(None);
+                }
+                "rueda" => raw.events.push(Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, n.next().unwrap_or(0.0)),
+                    modifiers: Modifiers::NONE,
+                }),
                 "escribir" => raw.events.push(Event::Text(rest.into())),
                 "soltar" => raw.dropped_files.push(egui::DroppedFile { path: Some(rest.into()), ..Default::default() }),
                 _ => {}

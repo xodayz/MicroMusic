@@ -9,6 +9,7 @@
 //! - `api`     : cliente de la Spotify Web API.
 //! - `setup`   : guía paso a paso de la primera vez.
 //! - `soloist` : arranca y controla Spotify Soloist (el que reproduce el audio).
+//! - `audio`   : vúmetro y ecualizador, sobre `wasapi` (el sonido de Windows).
 //! - `updater` : mantiene Soloist al día (caduca cada 90 días).
 //! - `release` : avisa de versiones nuevas de MicroMusic y las instala.
 //! - `mdns`    : anuncia Soloist en la red para emparejarlo.
@@ -18,19 +19,27 @@
 //! - `picture` : prepara la imagen de una playlist.
 //! - `app`     : estado y lógica de la aplicación.
 //! - `views`   : la interfaz gráfica (egui).
+//! - `nav`     : la barra lateral.
+//! - `settings`: la pantalla de ajustes, con el ecualizador.
+//! - `vinyl`   : el disco y el vúmetro de la vista grande.
 
 mod api;
 mod app;
+mod audio;
+mod aurora;
 mod auth;
 mod config;
 mod covers;
 mod dj;
 mod mdns;
 mod media;
+mod nav;
+mod news;
 mod picture;
 mod release;
 #[cfg(feature = "pruebas")]
 mod remote;
+mod settings;
 mod setup;
 mod skeleton;
 mod soloist;
@@ -38,6 +47,8 @@ mod taskbar;
 mod themes;
 mod updater;
 mod views;
+mod vinyl;
+mod wasapi;
 
 /// Puerto local que solo puede tener abierto un MicroMusic a la vez.
 const INSTANCE_PORT: u16 = 48_731;

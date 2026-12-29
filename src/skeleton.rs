@@ -4,7 +4,7 @@
 
 use crate::app::{MicroMusicApp, SearchTab, View};
 use crate::themes::th;
-use crate::views::{bold, columns, icon_font, muted, primary_button, section, CARD, ROW_H};
+use crate::views::{bold, columns, icon_font, muted, primary_button, section, tile_grid, CARD, CARD_GAP, CARD_H, ROW_H};
 use egui::{lerp, pos2, vec2, Rect, RichText, ScrollArea, Sense, Ui, Vec2};
 use std::time::Duration;
 
@@ -38,6 +38,7 @@ fn vary(i: usize) -> f32 {
 /// Misma forma que `track_row`.
 fn row(ui: &mut Ui, i: usize, cover: bool, album: bool) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
+    let album = album && rect.width() >= crate::views::ALBUM_MIN;
     let (x, w, album_x) = columns(rect, cover, album);
     let y = rect.center().y;
     block(ui, Rect::from_center_size(pos2(rect.left() + 24.0, y), vec2(12.0, 10.0)), 3.0);
@@ -64,20 +65,23 @@ pub fn rows(ui: &mut Ui, n: Option<usize>, cover: bool, album: bool) {
 
 /// Misma forma que `card`.
 fn card(ui: &mut Ui, i: usize, round: bool) {
-    let (rect, _) = ui.allocate_exact_size(vec2(CARD + 16.0, CARD + 62.0), Sense::hover());
-    let img = Rect::from_min_size(rect.min + vec2(8.0, 8.0), Vec2::splat(CARD));
+    let (rect, _) = ui.allocate_exact_size(vec2(CARD, CARD_H), Sense::hover());
+    let img = Rect::from_min_size(rect.min, Vec2::splat(CARD));
     block(ui, img, if round { CARD / 2.0 } else { 6.0 });
     block(ui, Rect::from_min_size(pos2(img.left(), img.bottom() + 11.0), vec2(CARD * (vary(i) + 0.2), 12.0)), 4.0);
-    block(ui, Rect::from_min_size(pos2(img.left(), img.bottom() + 31.0), vec2(CARD * vary(i + 1), 9.0)), 4.0);
+    // Las de artista solo llevan el nombre.
+    if !round {
+        block(ui, Rect::from_min_size(pos2(img.left(), img.bottom() + 31.0), vec2(CARD * vary(i + 1), 9.0)), 4.0);
+    }
 }
 
 /// Tarjetas: una fila, o las que llenen la pantalla.
 pub fn cards(ui: &mut Ui, one_row: bool, round: bool) {
-    let cols = ((ui.available_width() / (CARD + 18.0)) as usize).max(1);
+    let cols = (((ui.available_width() + CARD_GAP.x) / (CARD + CARD_GAP.x)) as usize).max(1);
     let left = (ui.clip_rect().bottom() - ui.cursor().top()).max(1.0);
-    let lines = if one_row { 1 } else { (left / (CARD + 64.0)).ceil() as usize };
+    let lines = if one_row { 1 } else { (left / (CARD_H + CARD_GAP.y)).ceil() as usize };
     ui.scope(|ui| {
-        ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
+        ui.spacing_mut().item_spacing = CARD_GAP;
         for l in 0..lines {
             ui.horizontal(|ui| (0..cols).for_each(|c| card(ui, l * cols + c, round)));
         }
@@ -90,7 +94,11 @@ pub fn sidebar(ui: &mut Ui) {
     let area = ui.available_rect_before_wrap();
     for i in 0..(area.height() / 52.0).ceil() as usize {
         let r = Rect::from_min_size(area.min + vec2(0.0, i as f32 * 52.0), vec2(area.width(), 52.0));
-        block(ui, Rect::from_center_size(pos2(r.left() + 26.0, r.center().y), Vec2::splat(40.0)), 4.0);
+        let small = r.width() < 100.0;
+        block(ui, Rect::from_center_size(pos2(if small { r.center().x } else { r.left() + 26.0 }, r.center().y), Vec2::splat(40.0)), 4.0);
+        if small {
+            continue;
+        }
         let w = r.width() - 66.0;
         block(ui, Rect::from_min_size(pos2(r.left() + 56.0, r.top() + 11.0), vec2(w * (vary(i) + 0.2), 11.0)), 4.0);
         block(ui, Rect::from_min_size(pos2(r.left() + 56.0, r.top() + 31.0), vec2(w * vary(i + 1), 9.0)), 4.0);
@@ -105,7 +113,7 @@ fn fixed(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 fn list(ui: &mut Ui, title: Option<&str>, cover: bool, album: bool) {
     if let Some(t) = title {
         ui.label(bold(t, 30.0));
-        line(ui, 130.0, 18.0);
+        line(ui, 130.0, 14.0);
         ui.add_space(6.0);
         line(ui, 110.0, 34.0);
     } else {
@@ -116,39 +124,44 @@ fn list(ui: &mut Ui, title: Option<&str>, cover: bool, album: bool) {
             ui.vertical(|ui| {
                 ui.add_space(14.0);
                 line(ui, 320.0, 38.0);
-                line(ui, 210.0, 18.0);
+                line(ui, 210.0, 14.0);
                 ui.add_space(6.0);
                 line(ui, 170.0, 40.0);
             });
         });
     }
     ui.add_space(8.0);
+    // En una ventana estrecha el buscador baja a su propia línea (ver `tracks_header`).
+    if ui.available_width() < 600.0 && matches!(title, None | Some("Lo que más escuchas")) {
+        ui.add_space(32.0);
+    }
     list_body(ui, cover, album);
 }
 
-/// Lo que va debajo de la cabecera de una lista: buscador, títulos de columna y filas.
+/// Lo que va debajo de la cabecera de una lista: títulos de columna y filas.
 pub fn list_body(ui: &mut Ui, cover: bool, album: bool) {
-    line(ui, 236.0, 28.0);
-    ui.add_space(26.0);
+    ui.add_space(32.0);
     rows(ui, None, cover, album);
+}
+
+/// Accesos rápidos de Inicio.
+pub fn tiles(ui: &mut Ui) {
+    let (cols, w) = tile_grid(ui);
+    for _ in 0..2 {
+        ui.horizontal(|ui| {
+            for _ in 0..cols {
+                let (r, _) = ui.allocate_exact_size(vec2(w, 58.0), Sense::hover());
+                block(ui, r, 6.0);
+            }
+        });
+    }
 }
 
 /// Silueta de la pantalla que se está abriendo.
 pub fn view(app: &MicroMusicApp, ui: &mut Ui) {
     fixed(ui, |ui| match &app.view {
         View::Home => {
-            ui.label(bold("Tu música", 28.0));
-            ui.add_space(4.0);
-            let cols = ((ui.available_width() / 260.0) as usize).clamp(2, 4);
-            let w = (ui.available_width() - 14.0 - 8.0 * (cols as f32 - 1.0)) / cols as f32;
-            for _ in 0..2 {
-                ui.horizontal(|ui| {
-                    for _ in 0..cols {
-                        let (r, _) = ui.allocate_exact_size(vec2(w, 58.0), Sense::hover());
-                        block(ui, r, 6.0);
-                    }
-                });
-            }
+            tiles(ui);
             section(ui, "Escuchado hace poco");
             cards(ui, true, false);
             ui.add_space(SHELF_BAR);
@@ -161,8 +174,7 @@ pub fn view(app: &MicroMusicApp, ui: &mut Ui) {
                 block(ui, r, 80.0);
                 ui.add_space(10.0);
                 ui.vertical(|ui| {
-                    ui.add_space(26.0);
-                    ui.label(muted("Artista"));
+                    ui.add_space(36.0);
                     line(ui, 280.0, 42.0);
                     line(ui, 190.0, 40.0);
                 });
@@ -187,7 +199,6 @@ pub fn dj(ui: &mut Ui) {
     for _ in 0..2 {
         ui.add_space(16.0);
         line(ui, 240.0, 26.0);
-        line(ui, 320.0, 16.0);
         rows(ui, Some(5), true, true);
     }
 }
@@ -205,23 +216,15 @@ pub fn search(ui: &mut Ui, tab: SearchTab) {
             cards(ui, true, false);
         }
         SearchTab::Tracks => {
-            section(ui, "Canciones");
+            ui.add_space(8.0);
             rows(ui, None, true, true);
         }
         SearchTab::Episodes => {
-            section(ui, "Episodios");
+            ui.add_space(8.0);
             rows(ui, None, true, false);
         }
         SearchTab::Artists | SearchTab::Albums | SearchTab::Playlists | SearchTab::Shows => {
-            section(
-                ui,
-                match tab {
-                    SearchTab::Artists => "Artistas",
-                    SearchTab::Albums => "Álbumes",
-                    SearchTab::Playlists => "Playlists",
-                    _ => "Podcasts",
-                },
-            );
+            ui.add_space(8.0);
             cards(ui, false, tab == SearchTab::Artists);
         }
     });

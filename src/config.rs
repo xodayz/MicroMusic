@@ -1,5 +1,6 @@
 //! Configuración persistente (en `%APPDATA%\MicroMusic` en Windows).
 
+use crate::audio::Gains;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -32,7 +33,24 @@ pub struct Config {
     /// Id de la paleta de colores (ver `themes.rs`).
     pub palette: String,
     pub recent_searches: Vec<String>,
+    /// Última versión cuyas novedades ya se enseñaron (ver `news.rs`).
+    pub seen_version: String,
+    /// Barra lateral encogida, solo con iconos.
+    pub nav_small: bool,
+    pub eq_on: bool,
+    /// Lo que sube o baja cada banda, en dB.
+    pub eq: Gains,
+    pub eq_presets: Vec<EqPreset>,
 }
+
+/// Ajuste del ecualizador guardado por el usuario.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct EqPreset {
+    pub name: String,
+    pub gains: Gains,
+}
+
+pub const MAX_PRESETS: usize = 5;
 
 impl Default for Config {
     fn default() -> Self {
@@ -50,6 +68,11 @@ impl Default for Config {
             setup_step: 0,
             palette: "micromusic".to_owned(),
             recent_searches: Vec::new(),
+            seen_version: String::new(),
+            nav_small: false,
+            eq_on: false,
+            eq: [0.0; 10],
+            eq_presets: Vec::new(),
         }
     }
 }

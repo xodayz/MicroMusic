@@ -10,7 +10,7 @@ Sin Electron: un solo `.exe` pequeño.
 
 ## Qué hace
 
-Biblioteca, búsqueda, playlists (crear, editar, ordenar), podcasts, cola, dispositivos, temporizador,
+Biblioteca, búsqueda, playlists (crear, editar, ordenar), podcasts, cola, dispositivos, ecualizador, temporizador,
 teclas multimedia y minirreproductor. La lista completa, con lo que Spotify no permite, está en
 [docs/COMPARATIVA.md](docs/COMPARATIVA.md).
 
@@ -44,6 +44,13 @@ MicroMusic (Rust + egui)
 | `src/setup.rs` | Guía paso a paso de la primera vez. |
 | `instalador/` | Script del instalador de Windows. |
 | `src/themes.rs` | Las 13 paletas de colores y el cálculo de contraste. |
+| `src/nav.rs` | La barra lateral, normal o solo con iconos. |
+| `src/news.rs` | Lo que se cuenta al abrir la app tras actualizarla. Se rellena con cada versión. |
+| `src/settings.rs` | La pantalla de ajustes, con el ecualizador y sus presets. |
+| `src/vinyl.rs` | El disco que gira y el vúmetro de la vista grande. |
+| `src/aurora.rs` | La aurora boreal del fondo, que se mueve con el sonido. |
+| `src/audio.rs` | Nivel y ecualizador del sonido de este PC. Todo en memoria: no guarda audio. |
+| `src/wasapi.rs` | Las llamadas al sonido de Windows que usa `audio.rs`. |
 | `assets/fonts/` | Fuente LT Saeada (licencia libre OFL, incluida en la carpeta). |
 
 ## Instalar (sin saber programar)
@@ -80,12 +87,12 @@ El ejecutable queda en `target/release/micromusic.exe`. Para probar cambios, `ca
 1. Entra en <https://developer.spotify.com/dashboard> con tu cuenta Premium y pulsa **Create app**.
 2. En *Redirect URIs* añade exactamente: `http://127.0.0.1:8898/callback`
 3. Marca **Web API** y guarda.
-4. Copia el **Client ID** y pégalo en MicroMusic → Ajustes → *Conexión con Spotify*.
+4. Copia el **Client ID** y pégalo en MicroMusic → Ajustes → *Conexión*.
 
 ### 3. Que suene en el PC (una vez)
 
-1. En el dashboard, abre **Spotify Soloist API Key**, genera tu clave y pégala en Ajustes → *Conexión con Spotify*.
-2. En Ajustes → *Reproductor de este PC*, pulsa **Descargar**.
+1. En el dashboard, abre **Spotify Soloist API Key**, genera tu clave y pégala en Ajustes → *Conexión*.
+2. En Ajustes → *Reproductor*, pulsa **Descargar**.
 3. **Emparejar:** abre Spotify en el móvil (misma Wi-Fi) → icono de dispositivos → elige **MicroMusic**.
 
 A partir de ahí no hay que repetir nada, salvo renovar el acceso con un clic cada 6 meses.

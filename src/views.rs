@@ -7,9 +7,10 @@
 
 use crate::api::{self, AlbumRef, Artist, Show, Track};
 use crate::app::{
-    Content, Ctl, Dialog, LibFilter, LibItem, ListKind, MicroMusicApp, PlayReq, PlaylistForm, Repeat, SearchTab, Sleep, Sort, Update, View,
+    Content, Ctl, Dialog, LibFilter, ListKind, MicroMusicApp, PlayReq, PlaylistForm, Repeat, SearchTab, Sleep, Sort, Update, View,
 };
 use crate::skeleton;
+use crate::vinyl;
 use crate::themes::{self, th, DANGER};
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
@@ -22,7 +23,7 @@ use std::time::{Duration, Instant};
 // ── Paleta (derivada del logo) ──
 
 /// Glifos de la fuente de iconos de Windows (Segoe Fluent Icons / MDL2 Assets).
-mod ic {
+pub(crate) mod ic {
     pub const PLAY: char = '\u{E768}';
     pub const PAUSE: char = '\u{E769}';
     pub const NEXT: char = '\u{E893}';
@@ -55,10 +56,18 @@ mod ic {
     pub const EDIT: char = '\u{E70F}';
     pub const DJ: char = '\u{E7F6}';
     pub const PICTURE: char = '\u{EB9F}';
+    pub const MENU: char = '\u{E700}';
+    pub const CHEVRON: char = '\u{E76C}';
+    pub const RELOAD: char = '\u{E72C}';
+    pub const COLOR: char = '\u{E790}';
+    pub const EQUALIZER: char = '\u{E9E9}';
+    pub const SPEAKER: char = '\u{E7F5}';
+    pub const LINK: char = '\u{E71B}';
+    pub const KEYBOARD: char = '\u{E765}';
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum ListSrc {
+pub(crate) enum ListSrc {
     Content,
     Popular,
     SearchTracks,
@@ -68,12 +77,12 @@ enum ListSrc {
 }
 
 /// Lo que se arrastra desde una fila de canción.
-struct DragTrack {
-    pos: usize,
-    uri: String,
+pub(crate) struct DragTrack {
+    pub(crate) pos: usize,
+    pub(crate) uri: String,
 }
 
-enum Action {
+pub(crate) enum Action {
     Nav(View),
     Back,
     Forward,
@@ -127,7 +136,7 @@ enum Action {
     SetSleep(Option<Sleep>),
 }
 
-type Actions = Vec<Action>;
+pub(crate) type Actions = Vec<Action>;
 
 // ───────────────────────────── Tema y fuentes ─────────────────────────────
 
@@ -234,6 +243,7 @@ pub fn apply_palette(ctx: &egui::Context, id: &str) {
     v.hyperlink_color = t.accent;
     for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
         w.fg_stroke.color = t.text;
+        w.corner_radius = egui::CornerRadius::same(6);
     }
     v.widgets.inactive.bg_fill = t.selected;
     v.widgets.inactive.weak_bg_fill = t.field;
@@ -251,7 +261,7 @@ pub fn apply_palette(ctx: &egui::Context, id: &str) {
 
 // ───────────────────────────── Imágenes ─────────────────────────────
 
-fn cover(ui: &Ui, rect: Rect, url: Option<&str>, radius: f32, fallback: char) {
+pub(crate) fn cover(ui: &Ui, rect: Rect, url: Option<&str>, radius: f32, fallback: char) {
     if !ui.is_rect_visible(rect) {
         return;
     }
@@ -303,15 +313,22 @@ fn text_font(ui: &Ui, pos: Pos2, text: &str, font: FontId, color: Color32, max_w
     ui.painter().galley(pos + vec2(0.0, (rect.height() - galley.size().y) * 0.5), galley, color);
     rect
 }
-fn text(ui: &Ui, pos: Pos2, s: &str, size: f32, color: Color32, max_w: f32) -> Rect {
+/// Una línea centrada en `top.x`.
+fn text_centered(ui: &Ui, top: Pos2, s: &str, font: FontId, color: Color32, max_w: f32) {
+    let mut job = LayoutJob::single_section(s.replace('\n', " "), TextFormat { font_id: font, color, ..Default::default() });
+    job.wrap = TextWrapping::truncate_at_width(max_w.max(10.0));
+    let galley = ui.fonts(|f| f.layout_job(job));
+    ui.painter().galley(top - vec2(galley.size().x / 2.0, 0.0), galley, color);
+}
+pub(crate) fn text(ui: &Ui, pos: Pos2, s: &str, size: f32, color: Color32, max_w: f32) -> Rect {
     text_font(ui, pos, s, FontId::proportional(size), color, max_w)
 }
-fn text_bold(ui: &Ui, pos: Pos2, s: &str, size: f32, color: Color32, max_w: f32) -> Rect {
+pub(crate) fn text_bold(ui: &Ui, pos: Pos2, s: &str, size: f32, color: Color32, max_w: f32) -> Rect {
     text_font(ui, pos, s, FontId::new(size, FontFamily::Name("bold".into())), color, max_w)
 }
 
 /// Botón de icono sin fondo, colocado en `rect`.
-fn icon_at(ui: &mut Ui, rect: Rect, icon: char, size: f32, color: Color32, tip: &str) -> Response {
+pub(crate) fn icon_at(ui: &mut Ui, rect: Rect, icon: char, size: f32, color: Color32, tip: &str) -> Response {
     let resp = ui.interact(rect, ui.id().with((tip, rect.min.x as i32, rect.min.y as i32)), Sense::click());
     let color = if resp.hovered() && color == th().muted { th().text } else { color };
     if resp.hovered() {
@@ -320,7 +337,7 @@ fn icon_at(ui: &mut Ui, rect: Rect, icon: char, size: f32, color: Color32, tip: 
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon, icon_font(size), color);
     resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip)
 }
-fn icon_button(ui: &mut Ui, icon: char, size: f32, color: Color32, tip: &str) -> Response {
+pub(crate) fn icon_button(ui: &mut Ui, icon: char, size: f32, color: Color32, tip: &str) -> Response {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
     icon_at(ui, rect, icon, size, color, tip)
 }
@@ -337,16 +354,24 @@ fn icon_menu(ui: &mut Ui, rect: Rect, icon: char, size: f32, color: Color32, add
 
 /// Icono de la barra inferior cuyo menú se abre hacia arriba, sin tapar el propio icono.
 fn icon_popup(ui: &mut Ui, rect: Rect, icon: char, color: Color32, tip: &str, add: impl FnOnce(&mut Ui)) -> Response {
+    icon_panel(ui, rect, icon, color, tip, egui::PopupCloseBehavior::CloseOnClick, 0.0, |ui| {
+        ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+        ui.with_layout(Layout::top_down_justified(Align::LEFT), add);
+    })
+}
+
+/// Como `icon_popup`, eligiendo cuándo se cierra. Si mide `width`, no se pega al borde derecho.
+#[allow(clippy::too_many_arguments)]
+fn icon_panel(ui: &mut Ui, rect: Rect, icon: char, color: Color32, tip: &str, close: egui::PopupCloseBehavior, width: f32, add: impl FnOnce(&mut Ui)) -> Response {
     let resp = icon_at(ui, rect, icon, 15.0, color, tip);
     let id = ui.id().with(("popup", tip));
     if resp.clicked() {
         ui.memory_mut(|m| m.toggle_popup(id));
     }
-    let close = egui::PopupCloseBehavior::CloseOnClick;
-    egui::popup::popup_above_or_below_widget(ui, id, &resp, egui::AboveOrBelow::Above, close, |ui| {
-        ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-        ui.with_layout(Layout::top_down_justified(Align::LEFT), add);
-    });
+    let mut anchor = resp.clone();
+    let over = anchor.rect.left() + width - (ui.ctx().screen_rect().right() - 12.0);
+    anchor.rect = anchor.rect.translate(vec2(-over.max(0.0), -4.0));
+    egui::popup::popup_above_or_below_widget(ui, id, &anchor, egui::AboveOrBelow::Above, close, add);
     resp
 }
 
@@ -364,9 +389,12 @@ fn play_circle(ui: &mut Ui, rect: Rect, icon: char, tip: &str) -> Response {
     resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip)
 }
 
-fn chip(ui: &mut Ui, label: &str, on: bool) -> Response {
+pub(crate) fn chip(ui: &mut Ui, label: &str, on: bool) -> Response {
+    chip_sized(ui, label, on, 13.0)
+}
+pub(crate) fn chip_sized(ui: &mut Ui, label: &str, on: bool, size: f32) -> Response {
     let (fill, color) = if on { (th().text, th().sidebar) } else { (th().field, th().text) };
-    ui.add(egui::Button::new(RichText::new(label).size(13.0).color(color)).fill(fill).corner_radius(14).min_size(vec2(0.0, 28.0)))
+    ui.add(egui::Button::new(RichText::new(label).size(size).color(color)).fill(fill).corner_radius(14).min_size(vec2(0.0, 28.0)))
         .on_hover_cursor(CursorIcon::PointingHand)
 }
 
@@ -423,6 +451,9 @@ fn web_url(uri: &str) -> String {
 // ───────────────────────────── Tarjetas ─────────────────────────────
 
 pub(crate) const CARD: f32 = 150.0;
+/// Portada y sus dos líneas de texto.
+pub(crate) const CARD_H: f32 = CARD + 48.0;
+pub(crate) const CARD_GAP: Vec2 = vec2(18.0, 16.0);
 
 struct Card<'a> {
     title: &'a str,
@@ -437,17 +468,18 @@ struct Card<'a> {
 }
 
 fn card(ui: &mut Ui, c: Card, actions: &mut Actions) {
-    let (rect, resp) = ui.allocate_exact_size(vec2(CARD + 16.0, CARD + 62.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(CARD, CARD_H), Sense::click());
     if !ui.is_rect_visible(rect) {
         return;
     }
-    let img = Rect::from_min_size(rect.min + vec2(8.0, 8.0), Vec2::splat(CARD));
+    let img = Rect::from_min_size(rect.min, Vec2::splat(CARD));
     let play_rect = Rect::from_center_size(img.right_bottom() - vec2(26.0, 26.0), Vec2::splat(40.0));
     let hovered = ui.rect_contains_pointer(rect);
+    let radius = if c.round { CARD / 2.0 } else { 6.0 };
+    cover(ui, img, c.image.as_deref(), radius, c.icon);
     if hovered {
-        ui.painter().rect_filled(rect, 8.0, th().hover);
+        ui.painter().rect_filled(img, radius, Color32::from_black_alpha(70));
     }
-    cover(ui, img, c.image.as_deref(), if c.round { CARD / 2.0 } else { 6.0 }, c.icon);
     text_bold(ui, pos2(img.left(), img.bottom() + 8.0), c.title, 14.0, th().text, CARD);
     text(ui, pos2(img.left(), img.bottom() + 28.0), c.subtitle, 12.0, th().muted, CARD);
     if let (true, Some(play)) = (hovered, c.play) {
@@ -463,7 +495,7 @@ fn card(ui: &mut Ui, c: Card, actions: &mut Actions) {
     }
 }
 
-fn link_menu(ui: &mut Ui, uri: &str, actions: &mut Actions) {
+pub(crate) fn link_menu(ui: &mut Ui, uri: &str, actions: &mut Actions) {
     if ui.button("Copiar enlace").clicked() {
         actions.push(Action::Copy(web_url(uri)));
         ui.close_menu();
@@ -474,19 +506,21 @@ fn link_menu(ui: &mut Ui, uri: &str, actions: &mut Actions) {
     }
 }
 
-fn nav(uri: &str) -> Option<Action> {
+pub(crate) fn nav(uri: &str) -> Option<Action> {
     View::from_uri(uri).map(Action::Nav)
 }
 
-fn album_card(ui: &mut Ui, a: &AlbumRef, actions: &mut Actions) {
+/// En la página del artista (`own_page`) sobra repetir su nombre y el tipo de disco.
+fn album_card(ui: &mut Ui, a: &AlbumRef, own_page: bool, actions: &mut Actions) {
     let year: String = a.release_date.as_deref().unwrap_or("").chars().take(4).collect();
     let kind = match a.album_type.as_deref() {
         Some("single") => "Sencillo",
         Some("compilation") => "Recopilatorio",
-        _ => "Álbum",
+        _ => "",
     };
     let artists = api::artist_names(&a.artists);
-    let subtitle = if year.is_empty() { artists } else { format!("{year} · {kind} · {artists}") };
+    let parts = if own_page { vec![year.as_str()] } else { vec![year.as_str(), kind, artists.as_str()] };
+    let subtitle = parts.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
     card(
         ui,
         Card {
@@ -508,7 +542,7 @@ fn artist_card(ui: &mut Ui, a: &Artist, actions: &mut Actions) {
         ui,
         Card {
             title: &a.name,
-            subtitle: "Artista",
+            subtitle: "",
             image: api::pick_image(&a.images, 160),
             round: true,
             icon: ic::PERSON,
@@ -541,10 +575,18 @@ fn show_card(ui: &mut Ui, s: &Show, actions: &mut Actions) {
 fn shelf(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
     ScrollArea::horizontal().id_salt(id).auto_shrink([false, true]).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.spacing_mut().item_spacing.x = CARD_GAP.x;
             add(ui);
         });
         ui.add_space(8.0);
+    });
+}
+
+/// Tarjetas en varias líneas.
+fn card_grid(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = CARD_GAP;
+        add(ui);
     });
 }
 
@@ -562,6 +604,9 @@ struct RowOpts {
     reorder: bool,
 }
 
+/// Con menos ancho que este, el álbum dejaría los títulos sin sitio.
+pub(crate) const ALBUM_MIN: f32 = 560.0;
+
 /// (x del texto, ancho del título, x del álbum)
 pub(crate) fn columns(rect: Rect, show_cover: bool, show_album: bool) -> (f32, f32, f32) {
     let x = rect.left() + if show_cover { 98.0 } else { 48.0 };
@@ -570,8 +615,9 @@ pub(crate) fn columns(rect: Rect, show_cover: bool, show_album: bool) -> (f32, f
     (x, album_x - x - 16.0, album_x)
 }
 
-fn track_header(app: &mut MicroMusicApp, ui: &mut Ui, o: RowOpts) {
+fn track_header(app: &mut MicroMusicApp, ui: &mut Ui, mut o: RowOpts) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+    o.show_album &= rect.width() >= ALBUM_MIN;
     let (x, _, album_x) = columns(rect, o.show_cover, o.show_album);
     let mut head = |ui: &mut Ui, left: f32, label: &str, sort: Sort| {
         let on = app.sort == sort;
@@ -598,8 +644,9 @@ fn track_header(app: &mut MicroMusicApp, ui: &mut Ui, o: RowOpts) {
     ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(1.0_f32, th().hover));
 }
 
-fn track_row(app: &MicroMusicApp, ui: &mut Ui, pos: usize, t: &Track, o: RowOpts, actions: &mut Actions) {
+fn track_row(app: &MicroMusicApp, ui: &mut Ui, pos: usize, t: &Track, mut o: RowOpts, actions: &mut Actions) {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click_and_drag());
+    o.show_album &= rect.width() >= ALBUM_MIN;
     if !ui.is_rect_visible(rect) {
         return;
     }
@@ -607,6 +654,9 @@ fn track_row(app: &MicroMusicApp, ui: &mut Ui, pos: usize, t: &Track, o: RowOpts
     let hovered = ui.rect_contains_pointer(rect);
     if hovered {
         ui.painter().rect_filled(rect, 6.0, th().hover);
+        if !t.is_local {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
     }
     let (x, title_w, album_x) = columns(rect, o.show_cover, o.show_album);
 
@@ -697,7 +747,10 @@ fn track_row(app: &MicroMusicApp, ui: &mut Ui, pos: usize, t: &Track, o: RowOpts
         }
     }
     let cy = rect.center().y;
-    heart(ui, Rect::from_center_size(pos2(rect.right() - 110.0, cy), Vec2::splat(28.0)), app, &t.uri, 14.0, !hovered, actions);
+    // En «Canciones que te gustan» todas lo tienen: marcarlo no diría nada.
+    if hovered || app.view != View::Liked {
+        heart(ui, Rect::from_center_size(pos2(rect.right() - 110.0, cy), Vec2::splat(28.0)), app, &t.uri, 14.0, !hovered, actions);
+    }
     ui.painter().text(pos2(rect.right() - 44.0, cy), Align2::RIGHT_CENTER, fmt_ms(t.duration_ms), FontId::proportional(13.0), th().muted);
     if !t.is_local {
         ui.push_id((o.src as u8, pos), |ui| {
@@ -763,6 +816,9 @@ fn track_menu(app: &MicroMusicApp, ui: &mut Ui, t: &Track, editable: bool, actio
 
 // ───────────────────────────── Entrada principal ─────────────────────────────
 
+/// Aire a cada lado del contenido, en todas las pantallas.
+const SIDE: i8 = 32;
+
 pub fn draw(app: &mut MicroMusicApp, ctx: &egui::Context) {
     if app.setup.is_some() {
         crate::setup::draw(app, ctx);
@@ -776,12 +832,12 @@ pub fn draw(app: &mut MicroMusicApp, ctx: &egui::Context) {
         mini_player(app, ctx, &mut actions);
     } else {
         player_bar(app, ctx, &mut actions);
-        sidebar(app, ctx, &mut actions);
+        crate::nav::sidebar(app, ctx, &mut actions);
         if app.show_queue {
             queue_panel(app, ctx, &mut actions);
         }
         egui::CentralPanel::default()
-            .frame(egui::Frame::default().fill(th().bg).inner_margin(egui::Margin { left: 24, right: 14, top: 14, bottom: 0 }))
+            .frame(egui::Frame::default().fill(th().bg).inner_margin(egui::Margin { left: SIDE, right: SIDE, top: 14, bottom: 0 }))
             .show(ctx, |ui| {
                 top_bar(app, ui, &mut actions);
                 banner(app, ui, &mut actions);
@@ -794,7 +850,7 @@ pub fn draw(app: &mut MicroMusicApp, ctx: &egui::Context) {
                     now_sliding(app, ui, slide, &mut actions);
                 }
                 match app.view.clone() {
-                    View::Settings => settings_view(app, ui, &mut actions),
+                    View::Settings => crate::settings::view(app, ui, &mut actions),
                     _ if app.api.is_none() => welcome_view(app, ui, &mut actions),
                     View::Search => search_view(app, ui, &mut actions),
                     View::Library => library_view(app, ui, &mut actions),
@@ -862,7 +918,11 @@ fn apply(app: &mut MicroMusicApp, ctx: &egui::Context, action: Action) {
         Action::RemoveFrom(uri) => app.remove_from_playlist(uri),
         Action::Move(from, to) => app.move_track(from, to),
         Action::Dialog(d) => app.dialog = Some(d),
-        Action::CloseDialog => app.dialog = None,
+        Action::CloseDialog => {
+            if let Some(Dialog::News(_)) = app.dialog.take() {
+                crate::news::seen(&mut app.config);
+            }
+        }
         Action::SubmitPlaylist => app.save_playlist_dialog(),
         Action::DeletePlaylist(uri) => {
             app.dialog = None;
@@ -1022,7 +1082,7 @@ fn shortcuts(app: &MicroMusicApp, ctx: &egui::Context, actions: &mut Actions) {
     }
 }
 
-fn new_playlist() -> Action {
+pub(crate) fn new_playlist() -> Action {
     Action::Dialog(Dialog::Playlist(PlaylistForm::default()))
 }
 
@@ -1040,173 +1100,8 @@ pub(crate) fn logo(ui: &Ui, rect: Rect) {
     p.circle_filled(rect.min + vec2(256.0, 306.0) * s, 32.0 * s, Color32::from_rgb(0xff, 0xb4, 0x54));
 }
 
-fn side_item(ui: &mut Ui, icon: char, label: &str, selected: bool) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
-    if selected || resp.hovered() {
-        ui.painter().rect_filled(rect, 6.0, if selected { th().selected } else { th().hover });
-    }
-    let color = if selected { th().text } else { th().muted };
-    ui.painter().text(pos2(rect.left() + 20.0, rect.center().y), Align2::CENTER_CENTER, icon, icon_font(16.0), color);
-    text(ui, pos2(rect.left() + 40.0, rect.center().y - 10.0), label, 14.0, color, rect.width() - 48.0);
-    resp.on_hover_cursor(CursorIcon::PointingHand)
-}
-
-fn lib_icon(f: LibFilter) -> char {
-    match f {
-        LibFilter::Artists => ic::PERSON,
-        LibFilter::Shows => ic::MIC,
-        _ => ic::NOTE,
-    }
-}
-
-fn lib_chips(app: &mut MicroMusicApp, ui: &mut Ui) {
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-        ui.spacing_mut().button_padding = vec2(10.0, 3.0);
-        for (label, f) in [("Playlists", LibFilter::Playlists), ("Álbumes", LibFilter::Albums), ("Artistas", LibFilter::Artists), ("Podcasts", LibFilter::Shows)] {
-            let on = app.lib_filter == f;
-            if chip(ui, label, on).clicked() {
-                app.lib_filter = if on { LibFilter::All } else { f };
-            }
-        }
-    });
-}
-
-fn lib_items(app: &MicroMusicApp) -> Vec<&LibItem> {
-    let q = app.lib_query.trim().to_lowercase();
-    app.library
-        .iter()
-        .filter(|i| app.lib_filter == LibFilter::All || i.filter == app.lib_filter)
-        .filter(|i| q.is_empty() || i.title.to_lowercase().contains(&q) || i.subtitle.to_lowercase().contains(&q))
-        .collect()
-}
-
-fn sidebar(app: &mut MicroMusicApp, ctx: &egui::Context, actions: &mut Actions) {
-    egui::SidePanel::left("sidebar")
-        .resizable(true)
-        .default_width(256.0)
-        .width_range(210.0..=400.0)
-        .frame(egui::Frame::default().fill(th().sidebar).inner_margin(egui::Margin { left: 12, right: 8, top: 12, bottom: 0 }))
-        .show(ctx, |ui| {
-            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
-            logo(ui, Rect::from_min_size(r.min + vec2(4.0, 2.0), Vec2::splat(28.0)));
-            text_bold(ui, r.min + vec2(42.0, 3.0), "MicroMusic", 18.0, th().text, 180.0);
-            ui.add_space(6.0);
-            ui.scope(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                for (icon, label, view) in [
-                    (ic::HOME, "Inicio", View::Home),
-                    (ic::SEARCH, "Buscar", View::Search),
-                    (ic::DJ, "Tu DJ", View::Dj),
-                    (ic::HEART, "Canciones que te gustan", View::Liked),
-                    (ic::TREND, "Lo que más escuchas", View::Top),
-                    (ic::MIC, "Tus episodios", View::Episodes),
-                    (ic::SETTINGS, "Ajustes", View::Settings),
-                ] {
-                    if side_item(ui, icon, label, app.view == view).clicked() {
-                        actions.push(Action::Nav(view));
-                    }
-                }
-            });
-            ui.separator();
-            ui.horizontal(|ui| {
-                let label = ui.add(egui::Label::new(bold("Tu biblioteca", 15.0)).sense(Sense::click()));
-                if label.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Ver en cuadrícula").clicked() {
-                    actions.push(Action::Nav(View::Library));
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if app.api.is_some() && icon_button(ui, ic::ADD, 14.0, th().muted, "Nueva playlist (Ctrl+N)").clicked() {
-                        actions.push(new_playlist());
-                    }
-                });
-            });
-            if app.api.is_none() {
-                return;
-            }
-            lib_chips(app, ui);
-            ui.add(egui::TextEdit::singleline(&mut app.lib_query).hint_text("Filtrar biblioteca").desired_width(f32::INFINITY).margin(vec2(8.0, 5.0)));
-            ui.add_space(2.0);
-            let area = ui.available_rect_before_wrap();
-            if !app.library_loaded {
-                reveal(ui, "sidebar", area, false, th().sidebar);
-                match &app.library_error {
-                    None => skeleton::sidebar(ui),
-                    // En la propia pantalla de biblioteca ya sale el error grande.
-                    Some(_) if app.view == View::Library => {}
-                    Some(_) => {
-                        ui.add_space(6.0);
-                        ui.label(muted("No se pudo cargar tu biblioteca."));
-                        if ui.button("Recargar").clicked() {
-                            actions.push(Action::Reload);
-                        }
-                    }
-                }
-                return;
-            }
-            let items = lib_items(app);
-            ui.spacing_mut().item_spacing.y = 0.0;
-            ScrollArea::vertical().auto_shrink([false, false]).drag_to_scroll(false).show_rows(ui, 52.0, items.len(), |ui, range| {
-                for i in range {
-                    library_row(app, ui, items[i], actions);
-                }
-            });
-            reveal(ui, "sidebar", area, true, th().sidebar);
-        });
-}
-
-fn library_row(app: &MicroMusicApp, ui: &mut Ui, it: &LibItem, actions: &mut Actions) {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
-    let selected = View::from_uri(&it.uri).is_some_and(|v| v == app.view);
-    let playing = !it.uri.is_empty() && it.uri == app.now.context_uri;
-    if let Some(id) = &it.editable_id {
-        if resp.dnd_hover_payload::<DragTrack>().is_some() {
-            ui.painter().rect_stroke(rect.shrink(1.0), 6.0, Stroke::new(2.0_f32, th().accent), egui::StrokeKind::Inside);
-        }
-        if let Some(d) = resp.dnd_release_payload::<DragTrack>() {
-            actions.push(Action::AddTo { id: id.clone(), name: it.title.clone(), uri: d.uri.clone() });
-        }
-    }
-    if selected || resp.hovered() {
-        ui.painter().rect_filled(rect, 6.0, if selected { th().selected } else { th().hover });
-    }
-    let img = Rect::from_center_size(pos2(rect.left() + 26.0, rect.center().y), Vec2::splat(40.0));
-    cover(ui, img, it.image.as_deref(), if it.filter == LibFilter::Artists { 20.0 } else { 4.0 }, lib_icon(it.filter));
-    let over_play = ui.rect_contains_pointer(rect) && it.filter != LibFilter::Shows && cover_play(ui, img, app, &it.uri, actions);
-    let w = rect.width() - 66.0;
-    text(ui, pos2(rect.left() + 56.0, rect.top() + 8.0), &it.title, 14.0, if playing { th().playing } else { th().text }, w);
-    text(ui, pos2(rect.left() + 56.0, rect.top() + 28.0), &it.subtitle, 12.0, th().muted, w);
-    if over_play {
-        // El clic era para el botón.
-    } else if resp.double_clicked() && it.filter != LibFilter::Shows {
-        actions.push(Action::PlayContext(it.uri.clone(), false));
-    } else if resp.clicked() {
-        actions.extend(nav(&it.uri));
-    }
-    resp.on_hover_cursor(CursorIcon::PointingHand).context_menu(|ui| {
-        if it.filter != LibFilter::Shows {
-            for (label, shuffle) in [("Reproducir", false), ("Reproducir en aleatorio", true)] {
-                if ui.button(label).clicked() {
-                    actions.push(Action::PlayContext(it.uri.clone(), shuffle));
-                    ui.close_menu();
-                }
-            }
-        }
-        link_menu(ui, &it.uri, actions);
-        ui.separator();
-        let own = it.filter == LibFilter::Playlists && it.editable_id.is_some();
-        if ui.button(if own { "Eliminar playlist…" } else { "Quitar de tu biblioteca" }).clicked() {
-            actions.push(if own {
-                Action::Dialog(Dialog::DeletePlaylist { uri: it.uri.clone(), name: it.title.clone() })
-            } else {
-                Action::Save(it.uri.clone(), false)
-            });
-            ui.close_menu();
-        }
-    });
-}
-
 /// Botón translúcido de reproducir sobre una portada pequeña. `true` si el ratón está encima.
-fn cover_play(ui: &mut Ui, img: Rect, app: &MicroMusicApp, uri: &str, actions: &mut Actions) -> bool {
+pub(crate) fn cover_play(ui: &mut Ui, img: Rect, app: &MicroMusicApp, uri: &str, actions: &mut Actions) -> bool {
     let current = !uri.is_empty() && uri == app.now.context_uri;
     let (icon, tip) = if current && app.now.playing { (ic::PAUSE, "Pausa") } else { (ic::PLAY, "Reproducir") };
     let resp = ui.interact(img, ui.id().with(("play", uri)), Sense::click());
@@ -1234,32 +1129,6 @@ fn top_bar(app: &MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
             ui.label(muted("Spotify tarda más de lo normal. Seguimos intentándolo…"));
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.add_space(10.0);
-            match &app.user {
-                Some(u) => {
-                    ui.menu_button(RichText::new(u.display_name.as_deref().unwrap_or(&u.id)), |ui| {
-                        if ui.button("Ver perfil en Spotify").clicked() {
-                            actions.push(Action::Open(format!("https://open.spotify.com/user/{}", u.id)));
-                            ui.close_menu();
-                        }
-                        if ui.button("Ajustes").clicked() {
-                            actions.push(Action::Nav(View::Settings));
-                            ui.close_menu();
-                        }
-                        if ui.button("Cerrar sesión").clicked() {
-                            actions.push(Action::Logout);
-                            ui.close_menu();
-                        }
-                    });
-                }
-                None if app.login_pending => {
-                    ui.label(muted("Acepta en el navegador…"));
-                }
-                None if app.api.is_some() => {
-                    ui.label(muted(if app.library_error.is_some() { "Sin conexión" } else { "Conectando…" }));
-                }
-                None => {}
-            }
             // Recordatorio discreto si se dejó para más tarde.
             if !app.show_update && !matches!(app.update, Update::None) {
                 ui.add_space(6.0);
@@ -1302,7 +1171,7 @@ fn banner(app: &MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
     } else if app.sol.days_left == Some(0) {
         show(ui, "El reproductor ha caducado", "Spotify obliga a renovarlo cada 90 días.", Some(("Actualizar", Action::UpdateSoloist)));
     } else if let (Some(why), false) = (renewal, app.login_pending) {
-        show(ui, "Renueva el acceso a Spotify", &format!("{why} Es un clic: no hay que escribir nada."), Some(("Renovar acceso", Action::Login)));
+        show(ui, "Renueva el acceso a Spotify", &why, Some(("Renovar acceso", Action::Login)));
     } else if app.soloist.is_some() && app.sol.connected && !app.sol.logged_in {
         show(
             ui,
@@ -1310,8 +1179,6 @@ fn banner(app: &MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
             &format!("Abre Spotify en tu móvil, en la misma Wi-Fi, toca el icono de dispositivos y elige «{}».", app.config.device_name),
             None,
         );
-    } else if app.sol.logged_in && !app.sol.is_active && app.api.is_some() && app.other_device_active() && app.now.playing {
-        show(ui, &format!("Sonando en «{}»", app.now.device), "", Some(("Pasar a este PC", Action::TransferHere)));
     }
 }
 
@@ -1357,11 +1224,12 @@ fn progress(app: &mut MicroMusicApp, ui: &mut Ui, left: f32, right: f32, y: f32,
     }
 }
 
-/// Título (enlace al álbum) y artistas (enlaces) de lo que suena.
-fn now_titles(app: &MicroMusicApp, ui: &mut Ui, pos: Pos2, w: f32, actions: &mut Actions) {
+/// Título (enlace al álbum) y artistas (enlaces) de lo que suena. Devuelve dónde acaba el texto.
+fn now_titles(app: &MicroMusicApp, ui: &mut Ui, pos: Pos2, w: f32, actions: &mut Actions) -> f32 {
     let n = &app.now;
     let title = if n.title.is_empty() { "Nada sonando" } else { n.title.as_str() };
     let r = text_bold(ui, pos, title, 14.5, th().text, w);
+    let title_end = r.right();
     if let Some(a) = nav(&n.album_uri) {
         if ui.interact(r, ui.id().with("np-title"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(&n.album).clicked() {
             actions.push(a);
@@ -1382,6 +1250,19 @@ fn now_titles(app: &MicroMusicApp, ui: &mut Ui, pos: Pos2, w: f32, actions: &mut
         }
         x = r.right() + 5.0;
     }
+    title_end.max(x - 5.0)
+}
+
+/// Suena en otro aparato: dónde, y cómo traerlo aquí. Va en la barra para no empujar la pantalla.
+fn elsewhere(app: &MicroMusicApp, ui: &mut Ui, pos: Pos2, w: f32, actions: &mut Actions) {
+    if !(app.sol.logged_in && !app.sol.is_active && app.api.is_some() && app.other_device_active() && app.now.playing) {
+        return;
+    }
+    let r = text(ui, pos, &format!("Suena en {}", app.now.device), 12.0, th().muted, w - 108.0);
+    let link = text(ui, pos2(r.right() + 8.0, pos.y), "Pasar a este PC", 12.0, th().accent, 100.0);
+    if ui.interact(link.expand(4.0), ui.id().with("elsewhere"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+        actions.push(Action::TransferHere);
+    }
 }
 
 fn player_bar(app: &mut MicroMusicApp, ctx: &egui::Context, actions: &mut Actions) {
@@ -1401,28 +1282,31 @@ fn player_bar(app: &mut MicroMusicApp, ctx: &egui::Context, actions: &mut Action
             if r.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Ampliar").clicked() {
                 actions.push(Action::ToggleNow);
             }
-            now_titles(app, ui, pos2(img.right() + 12.0, cy - 21.0), side_w - 110.0, actions);
+            let end = now_titles(app, ui, pos2(img.right() + 12.0, cy - 21.0), side_w - 110.0, actions);
             let uri = app.now.uri.clone();
-            heart(ui, Rect::from_center_size(pos2(full.left() + side_w - 14.0, cy), Vec2::splat(32.0)), app, &uri, 16.0, false, actions);
+            heart(ui, Rect::from_center_size(pos2(end + 24.0, cy), Vec2::splat(32.0)), app, &uri, 16.0, false, actions);
 
             // ── Centro: controles + barra de progreso ──
             let (l, r) = (full.left() + side_w + 16.0, full.right() - side_w - 16.0);
             play_controls(app, ui, pos2((l + r) / 2.0, full.top() + 21.0), actions);
             progress(app, ui, l, r, full.bottom() - 11.0, actions);
 
-            // ── Derecha: temporizador, cola, dispositivos, volumen, mini ──
+            // ── Derecha: temporizador, ecualizador, cola, dispositivos, volumen, mini ──
+            // En una ventana estrecha se juntan un poco para no pisar los controles.
+            let (step, vol_w) = if full.width() < 1000.0 { (27.0, 72.0) } else { (32.0, 88.0) };
+            elsewhere(app, ui, pos2(full.right() - 246.0, cy + 18.0), 246.0, actions);
             let mut x = full.right() - 12.0;
             let mut slot = |w: f32| {
-                let r = Rect::from_center_size(pos2(x - w / 2.0 + 6.0, cy), Vec2::splat(30.0));
+                let r = Rect::from_center_size(pos2(x - w / 2.0 + 6.0, cy), Vec2::splat(w.min(30.0)));
                 x -= w;
                 r
             };
-            if icon_at(ui, slot(32.0), ic::MINI, 14.0, th().muted, "Minirreproductor").clicked() {
+            if icon_at(ui, slot(step), ic::MINI, 14.0, th().muted, "Minirreproductor").clicked() {
                 actions.push(Action::ToggleMini);
             }
             let vol = app.volume_drag.unwrap_or(app.now.volume as f32);
-            let v = slot(88.0);
-            let bar = Rect::from_center_size(v.center(), vec2(74.0, 4.0));
+            let v = slot(vol_w);
+            let bar = Rect::from_center_size(v.center(), vec2(vol_w - 14.0, 4.0));
             let (live, done) = thin_slider(ui, "volume", bar, vol / 100.0);
             app.volume_drag = live.map(|f| f * 100.0);
             if let Some(f) = live {
@@ -1435,23 +1319,26 @@ fn player_bar(app: &mut MicroMusicApp, ctx: &egui::Context, actions: &mut Action
             let over_volume = ui.rect_contains_pointer(bar.expand2(vec2(40.0, 20.0)));
             let wheel = ui.input(|i| i.raw_scroll_delta.y);
             if over_volume && wheel != 0.0 {
-                let step = if wheel > 0.0 { 5 } else { -5 };
-                actions.push(Action::Ctl(Ctl::Volume((app.now.volume as i32 + step).clamp(0, 100) as u8)));
+                let by = if wheel > 0.0 { 5 } else { -5 };
+                actions.push(Action::Ctl(Ctl::Volume((app.now.volume as i32 + by).clamp(0, 100) as u8)));
             }
             let icon = if vol < 1.0 { ic::MUTE } else if vol < 50.0 { ic::VOLUME_LOW } else { ic::VOLUME };
-            if icon_at(ui, slot(32.0), icon, 15.0, th().muted, "Silenciar (M)").clicked() {
+            if icon_at(ui, slot(step), icon, 15.0, th().muted, "Silenciar (M)").clicked() {
                 actions.push(Action::Mute);
             }
             let color = if app.other_device_active() { th().accent } else { th().muted };
-            let r = icon_popup(ui, slot(32.0), ic::DEVICES, color, "Dispositivos", |ui| device_menu(app, ui, actions));
+            let r = icon_popup(ui, slot(step), ic::DEVICES, color, "Dispositivos", |ui| device_menu(app, ui, actions));
             if r.clicked() {
                 actions.push(Action::LoadDevices);
             }
-            if icon_at(ui, slot(32.0), ic::QUEUE, 15.0, if app.show_queue { th().accent } else { th().muted }, "Cola (Q)").clicked() {
+            if icon_at(ui, slot(step), ic::QUEUE, 15.0, if app.show_queue { th().accent } else { th().muted }, "Cola (Q)").clicked() {
                 actions.push(Action::ToggleQueue);
             }
+            let color = if app.config.eq_on { th().accent } else { th().muted };
+            let close = egui::PopupCloseBehavior::CloseOnClickOutside;
+            icon_panel(ui, slot(step), ic::EQUALIZER, color, "Ecualizador", close, crate::settings::EQ_POPUP, |ui| crate::settings::equalizer_popup(app, ui));
             let color = if app.sleep.is_some() { th().accent } else { th().muted };
-            icon_popup(ui, slot(32.0), ic::CLOCK, color, "Temporizador", |ui| sleep_menu(app, ui, actions));
+            icon_popup(ui, slot(step), ic::CLOCK, color, "Temporizador", |ui| sleep_menu(app, ui, actions));
         });
 }
 
@@ -1537,7 +1424,7 @@ fn queue_panel(app: &MicroMusicApp, ctx: &egui::Context, actions: &mut Actions) 
                 cover(ui, Rect::from_center_size(pos2(rect.left() + 24.0, rect.center().y), Vec2::splat(38.0)), img, 4.0, ic::NOTE);
                 text(ui, pos2(rect.left() + 52.0, rect.top() + 7.0), name, 13.5, color, rect.width() - 58.0);
                 text(ui, pos2(rect.left() + 52.0, rect.top() + 26.0), artists, 12.0, th().muted, rect.width() - 58.0);
-                resp
+                resp.on_hover_cursor(CursorIcon::PointingHand)
             };
             ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -1553,7 +1440,7 @@ fn queue_panel(app: &MicroMusicApp, ctx: &egui::Context, actions: &mut Actions) 
                     ui.label("La cola está vacía. Añade canciones con clic derecho.");
                 }
                 for (i, e) in app.queue.iter().enumerate() {
-                    if row(ui, &e.name, &e.artists, e.cover.as_deref(), th().text).on_hover_text("Saltar a esta canción").clicked() {
+                    if row(ui, &e.name, &e.artists, e.cover.as_deref(), th().text).clicked() {
                         actions.push(Action::SkipTo(i));
                     }
                 }
@@ -1589,7 +1476,7 @@ fn mini_player(app: &mut MicroMusicApp, ctx: &egui::Context, actions: &mut Actio
 /// La misma vista mientras baja (o vuelve a subir), por encima de lo que hubiera.
 fn now_sliding(app: &MicroMusicApp, ui: &Ui, slide: f32, actions: &mut Actions) {
     let inner = ui.available_rect_before_wrap();
-    let area = Rect::from_min_max(pos2(inner.left() - 24.0, inner.top()), inner.max + vec2(14.0, 0.0));
+    let area = inner.expand2(vec2(SIDE as f32, 0.0));
     let up = vec2(0.0, (slide - 1.0) * area.height());
     egui::Area::new(egui::Id::new("now-sliding")).order(egui::Order::Middle).fixed_pos(area.min).constrain(false).show(ui.ctx(), |ui| {
         ui.set_clip_rect(area);
@@ -1599,28 +1486,45 @@ fn now_sliding(app: &MicroMusicApp, ui: &Ui, slide: f32, actions: &mut Actions) 
     });
 }
 
-/// Vista grande de lo que suena.
+/// Vista grande de lo que suena: el disco girando y, debajo, sus datos. Todo centrado.
 fn now_view(app: &MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
     let full = ui.available_rect_before_wrap();
-    let side = (full.height() - 130.0).min(full.width() - 40.0).clamp(120.0, 520.0);
-    let img = Rect::from_center_size(pos2(full.center().x, full.top() + side / 2.0 + 8.0), Vec2::splat(side));
-    cover(ui, img, app.now.cover_large.as_deref(), 10.0, ic::NOTE);
-    text_bold(ui, pos2(img.left(), img.bottom() + 16.0), &app.now.title, 26.0, th().text, side - 50.0);
-    text(ui, pos2(img.left(), img.bottom() + 52.0), &app.now.artists, 16.0, th().muted, side - 50.0);
+    let dj = app.dj.at.filter(|_| app.dj.on).and_then(|i| app.dj.block_of(i)).map(|(b, _)| format!("Tu DJ · {}", app.dj.blocks[b].title));
+    let words = 142.0 + if dj.is_some() { 21.0 } else { 0.0 };
+    let radius = ((full.height() - words - 24.0) / 2.0).min(full.width() / 2.0 - 12.0) - vinyl::AROUND;
+    let radius = radius.clamp(60.0, 250.0);
+    let outer = radius + vinyl::AROUND;
+    let top = full.center().y - (outer * 2.0 + words) / 2.0;
+    let center = pos2(full.center().x, top + outer);
+
+    let picture = app.now.cover_large.as_deref().and_then(|u| crate::covers::get(ui.ctx(), u, radius * 2.0));
+    let peaks = app.plays_here().then(|| app.audio.levels());
+    let motion = vinyl::advance(ui, app.now.playing, peaks);
+    crate::aurora::show(ui, full.expand2(vec2(SIDE as f32, 0.0)), &motion);
+    vinyl::show(ui, center, radius, picture, &motion, peaks.is_some());
+
     let quality = match app.now.quality.as_str() {
         "lossless" => "Sin pérdida",
-        "very_high" => "Calidad muy alta",
-        "high" => "Calidad alta",
-        "normal" => "Calidad normal",
         "low" => "Calidad baja",
         _ => "",
     };
-    let line = [app.now.album.as_str(), quality].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-    text(ui, pos2(img.left(), img.bottom() + 76.0), &line, 13.0, th().muted, side - 50.0);
-    if let Some((b, _)) = app.dj.at.filter(|_| app.dj.on).and_then(|i| app.dj.block_of(i)) {
-        text(ui, pos2(img.left(), img.bottom() + 97.0), &format!("Tu DJ · {}", app.dj.blocks[b].title), 13.0, th().playing, side);
+    let album = [app.now.album.as_str(), quality].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+    let title = if app.now.title.is_empty() { "Nada sonando" } else { &app.now.title };
+    let bold = FontId::new(26.0, FontFamily::Name("bold".into()));
+    let mut y = center.y + outer + 12.0;
+    let lines = [
+        (title, bold, th().text, 36.0),
+        (&app.now.artists, FontId::proportional(16.0), th().muted, 24.0),
+        (&album, FontId::proportional(13.0), th().muted, 21.0),
+        (dj.as_deref().unwrap_or(""), FontId::proportional(13.0), th().playing, 21.0),
+    ];
+    for (words, font, color, height) in lines {
+        if !words.is_empty() {
+            text_centered(ui, pos2(center.x, y), words, font, color, full.width() - 40.0);
+            y += height;
+        }
     }
-    heart(ui, Rect::from_center_size(pos2(img.right() - 18.0, img.bottom() + 36.0), Vec2::splat(40.0)), app, &app.now.uri, 24.0, false, actions);
+    heart(ui, Rect::from_center_size(pos2(center.x, y + 24.0), Vec2::splat(40.0)), app, &app.now.uri, 22.0, false, actions);
 }
 
 fn toast(app: &MicroMusicApp, ctx: &egui::Context) {
@@ -1656,10 +1560,43 @@ fn dialog(app: &mut MicroMusicApp, ctx: &egui::Context, actions: &mut Actions) {
                 quiet_button(ui, "Cancelar", actions);
             });
         }
+        Dialog::News(list) => news_list(list, ui, actions),
     });
     if modal.backdrop_response.clicked() && !picking {
         actions.push(Action::CloseDialog);
     }
+}
+
+/// Cada novedad con el icono que hay que buscar en la app.
+fn news_list(list: &[&crate::news::New], ui: &mut Ui, actions: &mut Actions) {
+    ui.set_width(440.0);
+    modal_title(ui, "Novedades", actions);
+    ui.label(muted(format!("MicroMusic {}", crate::release::current())));
+    ui.add_space(14.0);
+    let height = ui.ctx().screen_rect().height() - 250.0;
+    ScrollArea::vertical().max_height(height).drag_to_scroll(false).show(ui, |ui| {
+        for n in list {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(42.0), Sense::hover());
+                ui.painter().rect_filled(r, 10.0, th().selected);
+                ui.painter().text(r.center(), Align2::CENTER_CENTER, n.icon, icon_font(18.0), th().text);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.set_width(ui.available_width() - 10.0);
+                    ui.label(bold(n.title, 15.0));
+                    ui.label(n.what);
+                    ui.label(muted(n.how));
+                });
+            });
+            ui.add_space(14.0);
+        }
+    });
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        if primary_button(ui, "Entendido").clicked() {
+            actions.push(Action::CloseDialog);
+        }
+    });
 }
 
 fn modal_frame(ctx: &egui::Context) -> egui::Frame {
@@ -1682,21 +1619,23 @@ fn quiet_button(ui: &mut Ui, label: &str, actions: &mut Actions) {
     }
 }
 
-/// Interruptor con su explicación a la izquierda; toda la fila se puede pulsar.
-fn switch_row(ui: &mut Ui, on: &mut bool, title: &str, detail: &str) {
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
+/// Interruptor con su nombre a la izquierda y, si hace falta, una aclaración; toda la fila se
+/// puede pulsar. `true` si acaba de cambiar.
+pub(crate) fn switch_row(ui: &mut Ui, on: &mut bool, title: &str, detail: &str) -> bool {
+    let h = if detail.is_empty() { 30.0 } else { 40.0 };
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
     if resp.clicked() {
         *on = !*on;
     }
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *on, title));
-    text(ui, r.min, title, 14.0, th().text, r.width() - 60.0);
+    text(ui, r.min + vec2(0.0, if detail.is_empty() { 6.0 } else { 0.0 }), title, 14.0, th().text, r.width() - 60.0);
     text(ui, r.min + vec2(0.0, 20.0), detail, 12.0, th().muted, r.width() - 60.0);
     let t = ui.ctx().animate_bool(resp.id, *on);
     let track = Rect::from_center_size(pos2(r.right() - 21.0, r.center().y), vec2(40.0, 22.0));
     ui.painter().rect_filled(track, 11.0, th().selected.lerp_to_gamma(th().accent, t));
     let x = egui::lerp(track.left() + 11.0..=track.right() - 11.0, t);
     ui.painter().circle_filled(pos2(x, track.center().y), 8.0, if t > 0.5 { th().on_accent } else { th().text });
-    resp.on_hover_cursor(CursorIcon::PointingHand);
+    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
 /// Crear o editar una playlist: la portada a la izquierda y los datos a la derecha.
@@ -1741,7 +1680,7 @@ fn playlist_form(f: &mut PlaylistForm, picking: bool, ui: &mut Ui, actions: &mut
             ui.spacing_mut().item_spacing.y = 6.0;
             ui.label(muted("Nombre").size(12.5));
             let first = ui.add(
-                egui::TextEdit::singleline(&mut f.name).hint_text("Ponle un nombre").char_limit(MAX_NAME).font(FontId::proportional(15.0)).desired_width(f32::INFINITY).margin(vec2(12.0, 9.0)),
+                egui::TextEdit::singleline(&mut f.name).char_limit(MAX_NAME).font(FontId::proportional(15.0)).desired_width(f32::INFINITY).margin(vec2(12.0, 9.0)),
             );
             if ui.memory(|m| m.focused().is_none()) {
                 first.request_focus();
@@ -1749,7 +1688,7 @@ fn playlist_form(f: &mut PlaylistForm, picking: bool, ui: &mut Ui, actions: &mut
             enter = first.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             ui.add_space(4.0);
             ui.label(muted("Descripción (opcional)").size(12.5));
-            ui.add(egui::TextEdit::multiline(&mut f.description).hint_text("¿De qué va?").char_limit(300).desired_rows(6).desired_width(f32::INFINITY).margin(vec2(12.0, 9.0)));
+            ui.add(egui::TextEdit::multiline(&mut f.description).char_limit(300).desired_rows(6).desired_width(f32::INFINITY).margin(vec2(12.0, 9.0)));
         });
     });
     ui.add_space(16.0);
@@ -1803,7 +1742,7 @@ fn update_dialog(update: &Update, ctx: &egui::Context, actions: &mut Actions) {
         ui.add_space(6.0);
         match error {
             Some(e) => ui.label(RichText::new(e).color(th().playing)),
-            None if crate::release::installed() => ui.label(muted("Tarda unos segundos: la música se para y la app vuelve a abrirse sola. Tu configuración se conserva.")),
+            None if crate::release::installed() => ui.label(muted("La música se parará unos segundos y la app volverá a abrirse sola.")),
             None => ui.label(muted("Esta copia no se instaló con el instalador: te llevamos a la página de descarga.")),
         };
         ui.add_space(8.0);
@@ -1829,7 +1768,7 @@ const REVEAL: f64 = 0.45;
 /// Al terminar una carga (`ready` pasa a ser verdad) descubre `area` con un fundido en
 /// diagonal, de arriba a la izquierda hacia abajo a la derecha. Se llama en cada frame,
 /// después de dibujar: lo que hace es tapar con `fill` lo que aún no toca ver.
-fn reveal(ui: &Ui, key: &str, area: Rect, ready: bool, fill: Color32) {
+pub(crate) fn reveal(ui: &Ui, key: &str, area: Rect, ready: bool, fill: Color32) {
     #[derive(Clone, Copy)]
     enum Step {
         Waiting,
@@ -1886,9 +1825,9 @@ fn dj_view(app: &MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
     ScrollArea::vertical().id_salt("dj").auto_shrink([false, false]).drag_to_scroll(false).show(ui, |ui| {
         ui.label(bold("Tu DJ", 28.0));
         let line = match playing {
-            Some(b) => dj.blocks[b].intro.as_str(),
-            None if waiting => "Buscando música para ti. La primera vez tarda unos segundos…",
-            None => "Lo que te gusta y artistas del mismo estilo, en bloques cortos. No se acaba.",
+            Some(b) => format!("Suena: {}", dj.blocks[b].title),
+            None if waiting => "Preparando la mezcla. La primera vez tarda unos segundos…".into(),
+            None => "Mezcla tu música con artistas parecidos.".into(),
         };
         ui.label(muted(line));
         if let (Some(e), true) = (&dj.error, dj.blocks.is_empty()) {
@@ -1903,10 +1842,10 @@ fn dj_view(app: &MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
         }
         ui.horizontal(|ui| {
             if playing.is_none() {
-                if primary_button(ui, "Empezar").clicked() {
+                if primary_button(ui, "Reproducir").clicked() {
                     actions.push(Action::PlayDj);
                 }
-            } else if primary_button(ui, "Cambiar de ambiente").on_hover_text("Salta al bloque siguiente").clicked() {
+            } else if primary_button(ui, "Siguiente bloque").clicked() {
                 actions.push(Action::NextDjBlock);
             }
             let again = egui::Button::new(if dj.loading { "Preparando más…" } else { "Mezclar de nuevo" }).corner_radius(17).min_size(vec2(0.0, 34.0));
@@ -1919,7 +1858,6 @@ fn dj_view(app: &MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
         for (i, b) in dj.blocks.iter().enumerate() {
             ui.add_space(16.0);
             ui.label(bold(&b.title, 20.0).color(if playing == Some(i) { th().playing } else { th().text }));
-            ui.label(muted(&b.intro).size(13.0));
             ui.add_space(2.0);
             ui.scope(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -1954,26 +1892,33 @@ fn draw_content(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
     }
 }
 
+/// Columnas y ancho de los accesos rápidos de Inicio.
+pub(crate) fn tile_grid(ui: &Ui) -> (usize, f32) {
+    let cols = ((ui.available_width() / 260.0) as usize).clamp(2, 4);
+    (cols, (ui.available_width() - 14.0 - 8.0 * (cols as f32 - 1.0)) / cols as f32)
+}
+
 fn home_view(app: &MicroMusicApp, ui: &mut Ui, recent: &[Track], top_tracks: &[Track], top_artists: &[Artist], actions: &mut Actions) {
     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        ui.label(bold("Tu música", 28.0));
-        ui.add_space(4.0);
-        // Accesos rápidos a la biblioteca.
-        let cols = ((ui.available_width() / 260.0) as usize).clamp(2, 4);
-        let w = (ui.available_width() - 14.0 - 8.0 * (cols as f32 - 1.0)) / cols as f32;
+        // Accesos rápidos a la biblioteca, que puede llegar después que el resto.
+        if !app.library_loaded && app.library_error.is_none() {
+            skeleton::tiles(ui);
+        }
+        let (cols, w) = tile_grid(ui);
         for chunk in app.library.iter().take(cols * 2).collect::<Vec<_>>().chunks(cols) {
             ui.horizontal(|ui| {
                 for it in chunk {
                     let (rect, resp) = ui.allocate_exact_size(vec2(w, 58.0), Sense::click());
                     let hovered = ui.rect_contains_pointer(rect);
                     ui.painter().rect_filled(rect, 6.0, if hovered { th().selected } else { th().field });
-                    cover(ui, Rect::from_min_size(rect.min, Vec2::splat(58.0)), it.image.as_deref(), 6.0, lib_icon(it.filter));
+                    cover(ui, Rect::from_min_size(rect.min, Vec2::splat(58.0)), it.image.as_deref(), 6.0, crate::nav::lib_icon(it.filter));
                     let playing = it.uri == app.now.context_uri;
                     text_bold(ui, pos2(rect.left() + 68.0, rect.center().y - 10.0), &it.title, 13.5, if playing { th().playing } else { th().text }, w - 76.0 - if hovered { 40.0 } else { 0.0 });
                     if hovered && it.filter != LibFilter::Shows {
                         let r = Rect::from_center_size(pos2(rect.right() - 26.0, rect.center().y), Vec2::splat(34.0));
-                        if play_circle(ui, r, ic::PLAY, "Reproducir").clicked() {
-                            actions.push(Action::PlayContext(it.uri.clone(), false));
+                        let (icon, tip) = if playing && app.now.playing { (ic::PAUSE, "Pausa") } else { (ic::PLAY, "Reproducir") };
+                        if play_circle(ui, r, icon, tip).clicked() {
+                            actions.push(if playing { Action::Ctl(Ctl::TogglePlay) } else { Action::PlayContext(it.uri.clone(), false) });
                         }
                     }
                     if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
@@ -2012,7 +1957,7 @@ fn home_view(app: &MicroMusicApp, ui: &mut Ui, recent: &[Track], top_tracks: &[T
             section(ui, "Tus canciones del último mes");
             let o = RowOpts { src: ListSrc::HomeTop, show_cover: true, show_album: true, editable: false, reorder: false };
             ui.spacing_mut().item_spacing.y = 0.0;
-            for (i, t) in top_tracks.iter().take(10).enumerate() {
+            for (i, t) in top_tracks.iter().take(5).enumerate() {
                 track_row(app, ui, i, t, o, actions);
             }
         }
@@ -2027,8 +1972,7 @@ fn artist_view(app: &MicroMusicApp, ui: &mut Ui, artist: &Artist, popular: &[Tra
             cover(ui, r, api::pick_image(&artist.images, 200).as_deref(), 80.0, ic::PERSON);
             ui.add_space(10.0);
             ui.vertical(|ui| {
-                ui.add_space(26.0);
-                ui.label(muted("Artista"));
+                ui.add_space(36.0);
                 ui.label(bold(&artist.name, 34.0));
                 ui.horizontal(|ui| {
                     if primary_button(ui, "Reproducir").clicked() {
@@ -2053,7 +1997,7 @@ fn artist_view(app: &MicroMusicApp, ui: &mut Ui, artist: &Artist, popular: &[Tra
             let group: Vec<&AlbumRef> = albums.iter().filter(|a| a.album_type.as_deref().unwrap_or("album") == kind).collect();
             if !group.is_empty() {
                 section(ui, title);
-                ui.horizontal_wrapped(|ui| group.iter().for_each(|a| album_card(ui, a, actions)));
+                card_grid(ui, |ui| group.iter().for_each(|a| album_card(ui, a, true, actions)));
             }
         }
         ui.add_space(20.0);
@@ -2132,6 +2076,15 @@ fn tracks_view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
 
 fn tracks_header(app: &mut MicroMusicApp, ui: &mut Ui, shown: usize, actions: &mut Actions) {
     let Content::Tracks(list) = &app.content else { return };
+    let mut filter = std::mem::take(&mut app.filter);
+    let plain = filter.is_empty() && app.sort == Sort::Default;
+    let mut search = |ui: &mut Ui, w: f32| {
+        ui.add(egui::TextEdit::singleline(&mut filter).hint_text("Buscar en esta lista").desired_width(w).margin(vec2(10.0, 6.0)));
+        if !filter.is_empty() {
+            ui.label(muted(format!("{shown} resultados")));
+        }
+    };
+    let mut placed = list.tracks.is_empty();
     ui.horizontal(|ui| {
         if list.image.is_some() {
             let (r, _) = ui.allocate_exact_size(Vec2::splat(160.0), Sense::hover());
@@ -2156,7 +2109,7 @@ fn tracks_header(app: &mut MicroMusicApp, ui: &mut Ui, shown: usize, actions: &m
             ui.horizontal(|ui| {
                 let playable = !list.tracks.is_empty() || list.note.is_some();
                 if playable && primary_button(ui, "Reproducir").clicked() {
-                    actions.push(if app.filter.is_empty() && app.sort == Sort::Default { Action::PlayList(false) } else { Action::PlayAt(ListSrc::Content, 0) });
+                    actions.push(if plain { Action::PlayList(false) } else { Action::PlayAt(ListSrc::Content, 0) });
                 }
                 if playable && list.kind != ListKind::Show && icon_button(ui, ic::SHUFFLE, 17.0, th().muted, "Reproducir en aleatorio").clicked() {
                     actions.push(Action::PlayList(true));
@@ -2193,6 +2146,14 @@ fn tracks_header(app: &mut MicroMusicApp, ui: &mut Ui, shown: usize, actions: &m
                         }
                     }
                 }
+                // A la derecha si cabe; si no, en su propia línea.
+                if !placed && ui.available_width() > 190.0 {
+                    placed = true;
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_space(10.0);
+                        search(ui, 170.0);
+                    });
+                }
             });
         });
     });
@@ -2200,19 +2161,15 @@ fn tracks_header(app: &mut MicroMusicApp, ui: &mut Ui, shown: usize, actions: &m
     if let Some(note) = &list.note {
         ui.label(muted(note));
     }
-    if !list.tracks.is_empty() {
-        ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut app.filter).hint_text("Buscar en esta lista").desired_width(220.0).margin(vec2(8.0, 5.0)));
-            if !app.filter.is_empty() {
-                ui.label(muted(format!("{shown} resultados")));
-            }
-        });
+    if !placed {
+        ui.horizontal(|ui| search(ui, 220.0));
     }
+    app.filter = filter;
 }
 
 fn library_view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
+    // Se filtra desde la barra lateral.
     ui.label(bold("Tu biblioteca", 28.0));
-    lib_chips(app, ui);
     ui.add_space(6.0);
     let area = ui.available_rect_before_wrap();
     if !app.library_loaded {
@@ -2227,14 +2184,13 @@ fn library_view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
         }
         return;
     }
-    let items = lib_items(app);
+    let items = crate::nav::items(app);
     if items.is_empty() {
         ui.label(muted("No hay nada que coincida."));
     }
-    let cell = vec2(CARD + 16.0, CARD + 62.0);
-    let cols = ((ui.available_width() / (cell.x + 2.0)) as usize).max(1);
-    ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
-    ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, cell.y, items.len().div_ceil(cols), |ui, rows| {
+    let cols = (((ui.available_width() + CARD_GAP.x) / (CARD + CARD_GAP.x)) as usize).max(1);
+    ui.spacing_mut().item_spacing = CARD_GAP;
+    ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, CARD_H, items.len().div_ceil(cols), |ui, rows| {
         for row in rows {
             ui.horizontal(|ui| {
                 for it in items.iter().skip(row * cols).take(cols) {
@@ -2243,7 +2199,7 @@ fn library_view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
                         subtitle: &it.subtitle,
                         image: it.image.clone(),
                         round: it.filter == LibFilter::Artists,
-                        icon: lib_icon(it.filter),
+                        icon: crate::nav::lib_icon(it.filter),
                         play: (it.filter != LibFilter::Shows).then(|| Action::PlayContext(it.uri.clone(), false)),
                         open: nav(&it.uri),
                         uri: &it.uri,
@@ -2327,7 +2283,11 @@ fn search_view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
             if tracks.is_empty() {
                 return false;
             }
-            section(ui, title);
+            if all {
+                section(ui, title);
+            } else {
+                ui.add_space(8.0);
+            }
             let o = RowOpts { src, show_cover: true, show_album, editable: false, reorder: false };
             ui.scope(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -2345,18 +2305,19 @@ fn search_view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
                 return;
             }
             any = true;
-            section(ui, title);
             if all {
+                section(ui, title);
                 shelf(ui, title, |ui| add(ui));
             } else {
-                ui.horizontal_wrapped(|ui| add(ui));
+                ui.add_space(8.0);
+                card_grid(ui, |ui| add(ui));
             }
         };
         if let Some(p) = &res.artists {
             cards(ui, "Artistas", p.items.iter().flatten().count(), &mut |ui| p.items.iter().flatten().for_each(|a| artist_card(ui, a, actions)));
         }
         if let Some(p) = &res.albums {
-            cards(ui, "Álbumes", p.items.iter().flatten().count(), &mut |ui| p.items.iter().flatten().for_each(|a| album_card(ui, a, actions)));
+            cards(ui, "Álbumes", p.items.iter().flatten().count(), &mut |ui| p.items.iter().flatten().for_each(|a| album_card(ui, a, false, actions)));
         }
         if let Some(p) = &res.playlists {
             cards(ui, "Playlists", p.items.iter().flatten().count(), &mut |ui| {
@@ -2427,237 +2388,6 @@ fn welcome_view(app: &MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
         } else if primary_button(ui, "Empezar").clicked() {
             actions.push(Action::OpenSetup);
         }
-    });
-}
-
-/// Rejilla de paletas: cada tarjeta enseña sus ocho tonos y se aplica al pulsarla.
-pub(crate) fn palette_picker(app: &mut MicroMusicApp, ui: &mut Ui) {
-    let current = themes::find(&app.config.palette).id;
-    let gap = 10.0;
-    let width = ui.available_width() - 12.0;
-    let cols = ((width + gap) / (220.0 + gap)).floor().max(1.0);
-    let w = ((width + gap) / cols - gap).min(300.0);
-    let mut chosen = None;
-    for row in themes::PALETTES.chunks(cols as usize) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            for p in row {
-                let (rect, resp) = ui.allocate_exact_size(vec2(w, 74.0), Sense::click());
-                let on = p.id == current;
-                resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, p.name));
-                if !ui.is_rect_visible(rect) {
-                    continue;
-                }
-                let painter = ui.painter();
-                painter.rect_filled(rect, 8.0, if on || resp.hovered() { th().selected } else { th().field });
-                let strip = Rect::from_min_size(rect.min + vec2(10.0, 10.0), vec2(w - 20.0, 28.0));
-                let step = strip.width() / p.swatches.len() as f32;
-                for (i, c) in p.swatches.iter().enumerate() {
-                    let r = Rect::from_min_size(strip.min + vec2(i as f32 * step, 0.0), vec2(step, strip.height()));
-                    let corner = egui::CornerRadius {
-                        nw: if i == 0 { 5 } else { 0 },
-                        sw: if i == 0 { 5 } else { 0 },
-                        ne: if i == 7 { 5 } else { 0 },
-                        se: if i == 7 { 5 } else { 0 },
-                    };
-                    painter.rect_filled(r, corner, Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, *c as u8));
-                }
-                if on || resp.has_focus() {
-                    painter.rect_stroke(rect, 8.0, Stroke::new(2.0_f32, th().accent), egui::StrokeKind::Inside);
-                }
-                text(ui, pos2(rect.left() + 10.0, rect.bottom() - 27.0), p.name, 13.0, th().text, w - 20.0);
-                if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                    chosen = Some(p.id);
-                }
-            }
-        });
-        ui.add_space(gap - 6.0);
-    }
-    if let Some(id) = chosen {
-        app.config.palette = id.to_owned();
-        app.draft.palette = id.to_owned();
-        app.config.save();
-        apply_palette(ui.ctx(), id);
-    }
-}
-
-fn settings_view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
-    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        ui.label(bold("Ajustes", 28.0));
-
-        section(ui, "Cuenta");
-        ui.allocate_ui_with_layout(vec2(ui.available_width(), 34.0), Layout::left_to_right(Align::Center), |ui| match (&app.user, app.login_pending) {
-            (Some(u), false) => {
-                ui.label(format!("Conectado como {}", u.display_name.as_deref().unwrap_or(&u.id)));
-                if ui.button("Renovar acceso").on_hover_text("Vuelve a empezar los 6 meses que dura la sesión").clicked() {
-                    actions.push(Action::Login);
-                }
-                if ui.button("Cerrar sesión").clicked() {
-                    actions.push(Action::Logout);
-                }
-            }
-            (_, true) => {
-                ui.spinner();
-                ui.label("Acepta en el navegador…");
-            }
-            (None, false) if !app.config.client_id.trim().is_empty() => {
-                if primary_button(ui, "Entrar con Spotify").clicked() {
-                    actions.push(Action::Login);
-                }
-            }
-            _ => {
-                ui.label(muted("Falta el Client ID (más abajo, en «Conexión con Spotify»)."));
-            }
-        });
-
-        section(ui, "Colores");
-        palette_picker(app, ui);
-
-        section(ui, "Reproductor de este PC");
-        let state = match (app.soloist.is_some(), app.sol.connected, app.sol.logged_in, app.sol.is_active) {
-            _ if app.updating => "Actualizando…",
-            (false, ..) => "Detenido",
-            (true, false, ..) => "Arrancando…",
-            (true, true, false, _) => "Esperando emparejamiento",
-            (true, true, true, false) => "Listo",
-            (true, true, true, true) => "Activo",
-        };
-        let days = match app.sol.days_left {
-            Some(d) if app.config.auto_update_soloist => format!(" · se renueva solo (quedan {d} días)"),
-            Some(d) => format!(" · caduca en {d} días"),
-            None => String::new(),
-        };
-        ui.label(format!("{state}{days}"));
-        if !app.sol.message.is_empty() {
-            ui.label(muted(&app.sol.message));
-        }
-        ui.horizontal(|ui| {
-            let label = if app.config.soloist_path.trim().is_empty() { "Descargar" } else { "Actualizar ahora" };
-            if ui.add_enabled(!app.updating, egui::Button::new(label)).clicked() {
-                actions.push(Action::UpdateSoloist);
-            }
-            if app.soloist.is_some() {
-                if ui.button("Reiniciar").clicked() {
-                    actions.push(Action::StartSoloist);
-                }
-                if ui.button("Detener").clicked() {
-                    actions.push(Action::StopSoloist);
-                }
-            } else if ui.button("Arrancar").clicked() {
-                actions.push(Action::StartSoloist);
-            }
-        });
-        let before = app.draft.auto_update_soloist;
-        ui.checkbox(&mut app.draft.auto_update_soloist, "Actualizar solo cuando esté a punto de caducar")
-            .on_hover_text("Descarga la versión oficial de Spotify y comprueba su firma antes de instalarla");
-        if before != app.draft.auto_update_soloist {
-            app.config.auto_update_soloist = app.draft.auto_update_soloist;
-            app.config.save();
-        }
-        ui.allocate_ui_with_layout(vec2(ui.available_width(), 34.0), Layout::left_to_right(Align::Center), |ui| {
-            ui.label("Igualar volumen entre canciones");
-            let label = |n: &str| match n {
-                "off" => "Desactivado",
-                "quiet" => "Suave",
-                "normal" => "Normal",
-                "loud" => "Alto",
-                _ => "Automático",
-            };
-            let old = app.draft.normalization.clone();
-            egui::ComboBox::from_id_salt("norm").selected_text(label(&old)).show_ui(ui, |ui| {
-                for n in ["auto", "off", "quiet", "normal", "loud"] {
-                    ui.selectable_value(&mut app.draft.normalization, n.to_owned(), label(n));
-                }
-            });
-            if old != app.draft.normalization {
-                actions.push(Action::SaveSettings);
-            }
-        });
-
-        ui.add_space(14.0);
-        egui::CollapsingHeader::new(bold("Conexión con Spotify", 16.0)).default_open(app.config.client_id.trim().is_empty()).show(ui, |ui| {
-            if ui.button("Abrir la guía paso a paso").clicked() {
-                actions.push(Action::OpenSetup);
-            }
-            ui.label(muted(
-                "Se rellena una sola vez y se queda guardado. Los dos códigos salen de tu panel de \
-                 desarrollador de Spotify (hace falta Premium).",
-            ));
-            ui.horizontal(|ui| {
-                ui.label("1.");
-                ui.hyperlink_to("Crear una app «Web API»", "https://developer.spotify.com/dashboard");
-                ui.label("con esta Redirect URI:");
-                ui.code(crate::auth::REDIRECT_URI);
-                if ui.small_button("Copiar").clicked() {
-                    ui.ctx().copy_text(crate::auth::REDIRECT_URI.to_owned());
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label("2.");
-                ui.hyperlink_to("Crear la API key de Soloist", "https://developer.spotify.com/dashboard/soloist");
-            });
-            ui.add_space(4.0);
-            egui::Grid::new("conn").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-                let field = |ui: &mut Ui, label: &str, value: &mut String, secret: bool| {
-                    ui.label(label);
-                    ui.add(egui::TextEdit::singleline(value).password(secret).desired_width(360.0));
-                    ui.end_row();
-                };
-                field(ui, "Client ID", &mut app.draft.client_id, false);
-                field(ui, "API key de Soloist", &mut app.draft.soloist_api_key, true);
-                field(ui, "Nombre de este PC en Spotify", &mut app.draft.device_name, false);
-                field(ui, "Ruta de soloist.exe", &mut app.draft.soloist_path, false);
-            });
-            ui.label(muted("Se guardan sin cifrar en %APPDATA%\\MicroMusic, en este PC.").size(12.0));
-            if primary_button(ui, "Guardar").clicked() {
-                actions.push(Action::SaveSettings);
-            }
-        });
-
-        ui.add_space(8.0);
-        egui::CollapsingHeader::new(bold("Atajos de teclado", 16.0)).show(ui, |ui| {
-            egui::Grid::new("keys").num_columns(2).spacing([24.0, 4.0]).show(ui, |ui| {
-                for (k, what) in [
-                    ("Espacio", "Reproducir o pausar"),
-                    ("Ctrl + ← / →", "Canción anterior o siguiente"),
-                    ("Mayús + ← / →", "Retroceder o avanzar 5 s"),
-                    ("Ctrl + ↑ / ↓", "Volumen"),
-                    ("M", "Silenciar"),
-                    ("Ctrl + S / Ctrl + R", "Aleatorio / Repetir"),
-                    ("Ctrl + K", "Buscar"),
-                    ("Ctrl + N", "Nueva playlist"),
-                    ("Q", "Cola"),
-                    ("Alt + ← / →", "Atrás o adelante"),
-                    ("F11", "Pantalla completa"),
-                ] {
-                    ui.label(k);
-                    ui.label(muted(what));
-                    ui.end_row();
-                }
-            });
-        });
-        section(ui, "Versión de MicroMusic");
-        ui.horizontal(|ui| {
-            ui.label(format!("Tienes la {}", env!("CARGO_PKG_VERSION")));
-            if ui.add_enabled(!app.checking, egui::Button::new(if app.checking { "Buscando…" } else { "Buscar actualizaciones" })).clicked() {
-                actions.push(Action::CheckUpdates);
-            }
-        });
-        if ui.checkbox(&mut app.config.check_updates, "Avisarme cuando haya una versión nueva").changed() {
-            app.draft.check_updates = app.config.check_updates;
-            app.config.save();
-        }
-
-        section(ui, "Tu DJ");
-        if ui.checkbox(&mut app.config.similar_artists, "Buscar artistas parecidos en ListenBrainz").changed() {
-            app.draft.similar_artists = app.config.similar_artists;
-            app.config.save();
-        }
-        ui.label(muted("Es una base de datos abierta. Solo se le pregunta por el nombre de algunos artistas que escuchas; no recibe tu cuenta.").size(12.5));
-
-        ui.add_space(16.0);
-        ui.label(muted(format!("MicroMusic {} · Contenido servido por Spotify. No es un producto de Spotify.", env!("CARGO_PKG_VERSION"))).size(12.0));
-        ui.add_space(20.0);
     });
 }
 

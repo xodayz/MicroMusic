@@ -68,7 +68,7 @@ fn agent() -> ureq::Agent {
         .build()
 }
 
-fn parse_version(v: &str) -> Option<(u32, u32, u32)> {
+pub fn parse_version(v: &str) -> Option<(u32, u32, u32)> {
     let mut p = v.trim().trim_start_matches('v').split('.').map(|n| n.parse().ok());
     let r = (p.next()??, p.next()??, p.next()??);
     p.next().is_none().then_some(r)
