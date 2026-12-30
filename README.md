@@ -38,6 +38,7 @@ MicroMusic (Rust + egui)
 | `src/config.rs` | Guarda ajustes y tokens en `%APPDATA%\MicroMusic`. |
 | `src/skeleton.rs` | Siluetas mientras carga y pantalla de error. |
 | `src/dj.rs` | El DJ: mezcla por bloques lo que te gusta con artistas parecidos. |
+| `src/emoji.rs` | Emojis en color. |
 | `src/frame.rs` | La ventana sin barra de título, con los botones dentro de la app. |
 | `src/picture.rs` | Prepara la imagen de una playlist. |
 | `src/stats.rs` | Cuánto escuchas, por día y hora. Apagado por defecto y solo en este PC. |
@@ -100,6 +101,8 @@ El ejecutable queda en `target/release/micromusic.exe`. Para probar cambios, `ca
 
 A partir de ahí no hay que repetir nada, salvo renovar el acceso con un clic cada 6 meses.
 El reproductor se actualiza solo antes de caducar.
+
+Los emojis son de [Twemoji](https://github.com/jdecked/twemoji) (© Twitter y colaboradores, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)). Cada dibujo se descarga de jsDelivr la primera vez que aparece y se guarda en el PC.
 
 ## Limitaciones conocidas (impuestas por Spotify en 2026)
 

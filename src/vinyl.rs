@@ -22,7 +22,10 @@ pub struct Motion {
     angle: f32,
     /// De 0 (parado) a 1.
     pub speed: f32,
+    /// Cada golpe tal como suena: es lo que mueve la aurora.
     pub level: [f32; 2],
+    /// Lo mismo, más tranquilo: es lo que enseña el vúmetro.
+    shown: [f32; 2],
     /// Marca del último pico, que baja despacio.
     hold: [f32; 2],
     /// Lo más alto que ha sonado hace poco: el vúmetro se mide respecto a esto, para que se
@@ -45,7 +48,10 @@ impl Motion {
             let to = if spinning { height(peaks[ch] / self.loudest) } else { 0.0 };
             let up = to > self.level[ch];
             self.level[ch] += (to - self.level[ch]) * (dt * if up { 30.0 } else { 9.0 }).min(1.0);
-            self.hold[ch] = (self.hold[ch] - dt * 0.35).max(self.level[ch]);
+            let to = if spinning { calm(peaks[ch] / self.loudest) } else { 0.0 };
+            let up = to > self.shown[ch];
+            self.shown[ch] += (to - self.shown[ch]) * (dt * if up { 10.0 } else { 4.0 }).min(1.0);
+            self.hold[ch] = (self.hold[ch] - dt * 0.25).max(self.shown[ch]);
         }
     }
 
@@ -57,6 +63,11 @@ impl Motion {
 /// De amplitud (0 a 1) a altura del vúmetro: en decibelios, como se oye.
 fn height(x: f32) -> f32 {
     ((20.0 * x.max(1e-5).log10() + 26.0) / 26.0).clamp(0.0, 1.0).powf(1.3)
+}
+
+/// Altura en el vúmetro: abarca más decibelios, así un golpe lo mueve menos, y no llega al tope.
+fn calm(x: f32) -> f32 {
+    ((20.0 * x.max(1e-5).log10() + 40.0) / 40.0).clamp(0.0, 1.0) * 0.88
 }
 
 /// Avanza el giro y el vúmetro. `peaks` es el nivel, si suena en este PC.
@@ -104,7 +115,7 @@ fn meter(ui: &Ui, center: Pos2, r: f32, m: &Motion) {
             // De abajo (90°) hacia arriba por su lado.
             let a = FRAC_PI_2 + side * PI * (i as f32 + 0.5) / MARKS as f32;
             // La última raya se enciende poco a poco, así no va a saltos.
-            let lit = (m.level[ch] * MARKS as f32 - i as f32).clamp(0.0, 1.0);
+            let lit = (m.shown[ch] * MARKS as f32 - i as f32).clamp(0.0, 1.0);
             let on = if i as f32 > MARKS as f32 * 0.78 { th().playing } else { th().accent };
             let color = if held > 0 && i == held.min(MARKS - 1) { on } else { off.lerp_to_gamma(on, lit) };
             let dir = Vec2::angled(a);
@@ -164,6 +175,25 @@ mod tests {
         assert!(m.level[0] > 0.95 && m.level[1] < m.level[0] && m.level[1] > 0.5);
         play(&mut m, 6.0, false, [0.5, 0.25]);
         assert!(m.still(), "parado no debe seguir gastando");
+    }
+
+    #[test]
+    fn the_meter_moves_much_less_than_the_music() {
+        let mut m = Motion::default();
+        play(&mut m, 3.0, true, [0.8, 0.8]);
+        let (mut music, mut meter) = ([1.0f32, 0.0f32], [1.0f32, 0.0f32]);
+        // Dos golpes por segundo sobre un fondo 12 dB más bajo.
+        for i in 0..250 {
+            let p = if i % 31 < 6 { 0.8 } else { 0.2 };
+            play(&mut m, 0.016, true, [p, p]);
+            if i > 60 {
+                music = [music[0].min(m.level[0]), music[1].max(m.level[0])];
+                meter = [meter[0].min(m.shown[0]), meter[1].max(m.shown[0])];
+            }
+        }
+        let (music, moved) = (music[1] - music[0], meter[1] - meter[0]);
+        println!("música {music:.2}, vúmetro {moved:.2}");
+        assert!(moved < music * 0.4 && moved > 0.05, "música {music}, vúmetro {moved}");
     }
 
     #[test]

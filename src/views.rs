@@ -367,7 +367,7 @@ fn icon_menu(ui: &mut Ui, rect: Rect, icon: char, size: f32, color: Color32, add
 
 /// Icono de la barra inferior cuyo menú se abre hacia arriba, sin tapar el propio icono.
 fn icon_popup(ui: &mut Ui, rect: Rect, icon: char, color: Color32, tip: &str, add: impl FnOnce(&mut Ui)) -> Response {
-    icon_panel(ui, rect, icon, color, tip, egui::PopupCloseBehavior::CloseOnClick, 0.0, |ui| {
+    icon_panel(ui, rect, icon, color, tip, egui::PopupCloseBehavior::CloseOnClick, 236.0, |ui| {
         ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
         ui.with_layout(Layout::top_down_justified(Align::LEFT), add);
     })
@@ -384,8 +384,49 @@ fn icon_panel(ui: &mut Ui, rect: Rect, icon: char, color: Color32, tip: &str, cl
     let mut anchor = resp.clone();
     let over = anchor.rect.left() + width - (ui.ctx().screen_rect().right() - 12.0);
     anchor.rect = anchor.rect.translate(vec2(-over.max(0.0), -4.0));
-    egui::popup::popup_above_or_below_widget(ui, id, &anchor, egui::AboveOrBelow::Above, close, add);
+    popup(ui, id, &anchor, resp.rect.center().x, true, close, add);
     resp
+}
+
+/// Menú que nace del botón que lo abre, en `origin`, y vuelve a él al cerrarse. Mientras se
+/// va solo se repite su último dibujo: ya no se puede pulsar nada.
+pub(crate) fn popup(ui: &Ui, id: egui::Id, anchor: &Response, origin: f32, above: bool, close: egui::PopupCloseBehavior, add: impl FnOnce(&mut Ui)) {
+    let ctx = ui.ctx();
+    let open = ui.memory(|m| m.is_popup_open(id));
+    let time = if open { 0.2 } else { 0.13 };
+    let t = ctx.animate_bool_with_time_and_easing(id.with("open"), open, time, egui::emath::easing::cubic_out);
+    let layer = egui::LayerId::new(egui::Order::Foreground, id);
+    let last = id.with("last");
+    if t <= 0.0 && !open {
+        ctx.data_mut(|d| d.remove::<std::sync::Arc<Vec<egui::epaint::ClippedShape>>>(last));
+        return;
+    }
+    let (edge, pivot, away) = if above { (anchor.rect.left_top(), Align2::LEFT_BOTTOM, 1.0) } else { (anchor.rect.left_bottom(), Align2::LEFT_TOP, -1.0) };
+    let from = pos2(origin, edge.y).to_vec2();
+    let scale = egui::lerp(0.94..=1.0, t);
+    let place = egui::emath::TSTransform::from_translation(from + vec2(0.0, (1.0 - t) * 10.0 * away)) * egui::emath::TSTransform::from_scaling(scale) * egui::emath::TSTransform::from_translation(-from);
+    ctx.set_transform_layer(layer, place);
+    if !open {
+        let shapes = ctx.data(|d| d.get_temp::<std::sync::Arc<Vec<egui::epaint::ClippedShape>>>(last));
+        let mut p = ctx.layer_painter(layer);
+        p.set_opacity(t);
+        for s in shapes.iter().flat_map(|s| s.iter()) {
+            p.with_clip_rect(s.clip_rect).add(s.shape.clone());
+        }
+        return;
+    }
+    let frame = egui::Frame::popup(ui.style());
+    let area = egui::Area::new(id).kind(egui::UiKind::Popup).order(egui::Order::Foreground).fixed_pos(edge).default_width(0.0).pivot(pivot).fade_in(false);
+    let shown = area.show(ctx, |ui| {
+        ui.set_opacity(t);
+        frame.show(ui, |ui| ui.with_layout(Layout::top_down_justified(Align::LEFT), add));
+    });
+    let shapes: Vec<_> = ctx.graphics(|g| g.get(layer).map(|l| l.all_entries().cloned().collect()).unwrap_or_default());
+    ctx.data_mut(|d| d.insert_temp(last, std::sync::Arc::new(shapes)));
+    let outside = anchor.clicked_elsewhere() && (matches!(close, egui::PopupCloseBehavior::CloseOnClick) || shown.response.clicked_elsewhere());
+    if outside || ui.input(|i| i.key_pressed(Key::Escape)) {
+        ui.memory_mut(|m| m.close_popup());
+    }
 }
 
 pub(crate) fn primary_button(ui: &mut Ui, label: &str) -> Response {
@@ -849,21 +890,21 @@ pub fn draw(app: &mut MicroMusicApp, ctx: &egui::Context) {
     } else {
         player_bar(app, ctx, &mut actions);
         crate::nav::sidebar(app, ctx, &mut actions);
-        if app.show_queue {
-            queue_panel(app, ctx, &mut actions);
-        }
+        queue_panel(app, ctx, &mut actions);
         egui::CentralPanel::default()
             .frame(egui::Frame::default().fill(th().bg).inner_margin(egui::Margin { left: SIDE, right: SIDE, top: 14, bottom: 0 }))
             .show(ctx, |ui| {
                 top_bar(app, ui, &mut actions);
                 banner(app, ui, &mut actions);
                 let slide = ctx.animate_bool_with_time_and_easing(egui::Id::new("now-slide"), app.show_now, 0.38, egui::emath::easing::cubic_in_out);
-                if slide >= 1.0 {
-                    now_view(app, ui, &mut actions);
-                    return;
-                }
+                // Siempre en la misma capa, también quieta: si cambiara al empezar a salir, egui
+                // la daría por nueva y durante un instante se vería lo de detrás.
                 if slide > 0.0 {
                     now_sliding(app, ui, slide, &mut actions);
+                }
+                crate::covers::keep_behind(ctx, slide >= 1.0);
+                if slide >= 1.0 {
+                    return;
                 }
                 match app.view.clone() {
                     View::Settings => crate::settings::view(app, ui, &mut actions),
@@ -1382,7 +1423,7 @@ fn player_bar(app: &mut MicroMusicApp, ctx: &egui::Context, actions: &mut Action
 }
 
 fn sleep_menu(app: &MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
-    ui.set_min_width(170.0);
+    ui.set_min_width(200.0);
     match app.sleep {
         Some(Sleep::At(t)) => {
             let left = t.saturating_duration_since(Instant::now()).as_secs() / 60 + 1;
@@ -1442,12 +1483,28 @@ fn device_menu(app: &MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
 }
 
 fn queue_panel(app: &MicroMusicApp, ctx: &egui::Context, actions: &mut Actions) {
-    let top = if crate::frame::reserved(ctx) > 0.0 { 42 } else { 12 };
-    egui::SidePanel::right("queue")
-        .default_width(290.0)
-        .width_range(220.0..=420.0)
-        .frame(egui::Frame::default().fill(th().sidebar).inner_margin(egui::Margin { left: 12, right: 8, top, bottom: 0 }))
+    let top = if crate::frame::reserved(ctx) > 0.0 { 42.0 } else { 12.0 };
+    // Entra y sale por la derecha, como la barra lateral. Mientras se mueve, el contenido ya
+    // mide lo que medirá abierto.
+    let t = ctx.animate_bool_with_time_and_easing(egui::Id::new("queue-slide"), app.show_queue, 0.28, egui::emath::easing::cubic_in_out);
+    if t <= 0.0 {
+        return;
+    }
+    let id = egui::Id::new("queue-wide");
+    let (wide, was_open) = ctx.data(|d| d.get_temp::<(f32, bool)>(id)).unwrap_or((310.0, false));
+    let open = t >= 1.0;
+    let panel = egui::SidePanel::right("queue").resizable(open);
+    let panel = if open && was_open { panel.default_width(wide).width_range(240.0..=440.0) } else { panel.exact_width((wide * t).max(1.0)) };
+    let shown = panel
+        .show_separator_line(open)
+        .frame(egui::Frame::default().fill(th().sidebar))
         .show(ctx, |ui| {
+            let full = ui.max_rect();
+            ui.allocate_rect(full, Sense::hover());
+            ui.set_clip_rect(full.intersect(ui.clip_rect()));
+            let inside = Rect::from_min_size(full.min, vec2(if open { full.width() } else { wide }, full.height()));
+            let inside = Rect::from_min_max(inside.min + vec2(12.0, top), inside.max - vec2(8.0, 0.0));
+            let ui = &mut ui.new_child(UiBuilder::new().max_rect(inside));
             ui.horizontal(|ui| {
                 ui.set_min_height(34.0);
                 ui.label(bold("Cola", 18.0));
@@ -1497,6 +1554,8 @@ fn queue_panel(app: &MicroMusicApp, ctx: &egui::Context, actions: &mut Actions) 
                 ui.add_space(12.0);
             });
         });
+    let wide = if open { shown.response.rect.width() } else { wide };
+    ctx.data_mut(|d| d.insert_temp(id, (wide, open)));
 }
 
 fn mini_player(app: &mut MicroMusicApp, ctx: &egui::Context, actions: &mut Actions) {
@@ -1519,7 +1578,7 @@ fn now_sliding(app: &MicroMusicApp, ui: &Ui, slide: f32, actions: &mut Actions) 
     let inner = ui.available_rect_before_wrap();
     let area = inner.expand2(vec2(SIDE as f32, 0.0));
     let up = vec2(0.0, (slide - 1.0) * area.height());
-    egui::Area::new(egui::Id::new("now-sliding")).order(egui::Order::Middle).fixed_pos(area.min).constrain(false).show(ui.ctx(), |ui| {
+    egui::Area::new(egui::Id::new("now-sliding")).order(egui::Order::Middle).fixed_pos(area.min).constrain(false).fade_in(false).show(ui.ctx(), |ui| {
         ui.set_clip_rect(area);
         ui.allocate_rect(area, Sense::click()); // que los clics no pasen a lo de debajo
         ui.painter().rect_filled(area.translate(up), 0.0, th().bg);

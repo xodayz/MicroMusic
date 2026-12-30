@@ -18,7 +18,7 @@ pub struct New {
 }
 
 /// De la más nueva a la más antigua.
-const NEWS: &[(&str, &[New])] = &[(
+const NEWS: &[(&str, &[New])] = &[("0.6.1", &[]), (
     "0.6.0",
     &[
         New {

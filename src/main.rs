@@ -33,6 +33,7 @@ mod auth;
 mod config;
 mod covers;
 mod dj;
+mod emoji;
 mod frame;
 mod mdns;
 mod media;

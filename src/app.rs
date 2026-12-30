@@ -2671,6 +2671,7 @@ impl eframe::App for MicroMusicApp {
         self.process_messages();
         self.tick();
         crate::views::draw(self, ctx);
+        crate::emoji::paint(ctx);
         crate::covers::sweep(ctx);
 
         // En reposo solo repintamos para el sondeo, así la app casi no consume CPU.

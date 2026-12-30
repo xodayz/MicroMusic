@@ -6,7 +6,7 @@ use crate::settings::name_of;
 use crate::skeleton;
 use crate::stats::{self, Bar, Span};
 use crate::themes::th;
-use crate::views::{
+use crate::views::{popup, 
     artist_card, bold, card, chip, cover, ic, icon_at, icon_button, muted, nav, primary_button, reveal, section, shelf, track_row, Action, Actions, Card, ListSrc, RowOpts,
 };
 use egui::{pos2, vec2, Align, Align2, FontId, Layout, Pos2, Rect, ScrollArea, Sense, Stroke, Ui, Vec2};
@@ -157,7 +157,7 @@ pub(crate) fn stats_view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Act
                 if resp.clicked() {
                     ui.memory_mut(|m| m.toggle_popup(id));
                 }
-                egui::popup::popup_above_or_below_widget(ui, id, &resp, egui::AboveOrBelow::Below, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                popup(ui, id, &resp, resp.rect.center().x, false, egui::PopupCloseBehavior::CloseOnClick, |ui| {
                     ui.set_min_width(150.0);
                     ui.visuals_mut().widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
                     ui.with_layout(Layout::top_down_justified(Align::LEFT), |ui| {

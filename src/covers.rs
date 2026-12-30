@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -42,10 +43,26 @@ struct Shared {
 }
 
 static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
+/// Fotograma en el que algo tapó la pantalla entera; 0 si no hay nada delante.
+static COVERED: AtomicU64 = AtomicU64::new(0);
+
+/// Mientras algo tapa la pantalla, guarda las imágenes de detrás para que al volver ya estén.
+pub fn keep_behind(ctx: &egui::Context, covered: bool) {
+    let now = if covered { ctx.cumulative_pass_nr() } else { 0 };
+    if (COVERED.load(Ordering::Relaxed) != 0) != covered {
+        COVERED.store(now, Ordering::Relaxed);
+    }
+}
+
+/// Se intentó hace poco y no hay imagen.
+pub fn failed(ctx: &egui::Context, url: &str, size: f32) -> bool {
+    let id = (url.to_owned(), bucket(size * ctx.pixels_per_point()));
+    SHARED.get().is_some_and(|s| matches!(s.entries.lock().unwrap().get(&id), Some(Entry { state: State::Failed(_), .. })))
+}
 
 /// Tamaños fijos para no guardar la misma carátula en veinte medidas parecidas.
 fn bucket(px: f32) -> u32 {
-    [64, 128, 256, 512].into_iter().find(|b| px <= *b as f32 * 1.1).unwrap_or(1024)
+    [32, 64, 128, 256, 512].into_iter().find(|b| px <= *b as f32 * 1.1).unwrap_or(1024)
 }
 
 const FADE: f32 = 0.22;
@@ -83,7 +100,9 @@ pub fn get(ctx: &egui::Context, url: &str, size: f32) -> Option<(egui::TextureId
 pub fn sweep(ctx: &egui::Context) {
     let Some(shared) = SHARED.get() else { return };
     let frame = ctx.cumulative_pass_nr();
-    shared.entries.lock().unwrap().retain(|_, e| frame.saturating_sub(e.last_used) < UNUSED_FRAMES);
+    let covered = COVERED.load(Ordering::Relaxed);
+    let recent = |e: &Entry, at: u64| at.saturating_sub(e.last_used) < UNUSED_FRAMES;
+    shared.entries.lock().unwrap().retain(|_, e| recent(e, frame) || covered != 0 && e.last_used <= covered && recent(e, covered));
 }
 
 fn start(ctx: &egui::Context) -> Arc<Shared> {
@@ -136,25 +155,32 @@ fn load(agent: &ureq::Agent, dir: &std::path::Path, url: &str, side: u32) -> Opt
     }
     let bytes = (0..7).find_map(|n| {
         std::thread::sleep(Duration::from_millis(100 * n));
-        download(agent, url)
-    })?;
+        match download(agent, url) {
+            Err(gone) if gone => Some(None), // no existe: insistir no sirve
+            r => r.ok().map(Some),
+        }
+    })??;
     let img = thumbnail(&bytes, side)?;
     let _ = std::fs::write(&file, &bytes);
     Some(img)
 }
 
-fn download(agent: &ureq::Agent, url: &str) -> Option<Vec<u8>> {
+/// El error dice si la imagen no existe.
+fn download(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, bool> {
     let mut bytes = Vec::new();
-    agent.get(url).call().ok()?.into_reader().take(MAX_BYTES).read_to_end(&mut bytes).ok()?;
-    Some(bytes)
+    let r = agent.get(url).call().map_err(|e| matches!(e, ureq::Error::Status(404, _)))?;
+    r.into_reader().take(MAX_BYTES).read_to_end(&mut bytes).map_err(|_| false)?;
+    Ok(bytes)
 }
 
 /// Decodifica, recorta al cuadrado y reduce (nunca amplía).
 fn thumbnail(bytes: &[u8], side: u32) -> Option<ColorImage> {
     let img = image::load_from_memory(bytes).ok()?;
     let side = side.min(img.width().min(img.height())).max(1);
-    let rgb = img.resize_to_fill(side, side, image::imageops::FilterType::Triangle).to_rgb8();
-    Some(ColorImage::from_rgb([side as usize, side as usize], rgb.as_raw()))
+    let clear = img.color().has_alpha();
+    let img = img.resize_to_fill(side, side, image::imageops::FilterType::Triangle);
+    let size = [side as usize; 2];
+    Some(if clear { ColorImage::from_rgba_unmultiplied(size, img.to_rgba8().as_raw()) } else { ColorImage::from_rgb(size, img.to_rgb8().as_raw()) })
 }
 
 fn cache_dir() -> PathBuf {
@@ -193,6 +219,6 @@ mod tests {
 
     #[test]
     fn buckets_cover_every_size() {
-        assert_eq!([bucket(40.0), bucket(70.0), bucket(150.0), bucket(900.0)], [64, 64, 256, 1024]);
+        assert_eq!([bucket(20.0), bucket(40.0), bucket(70.0), bucket(150.0), bucket(900.0)], [32, 64, 64, 256, 1024]);
     }
 }

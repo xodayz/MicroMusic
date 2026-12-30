@@ -5,7 +5,7 @@ use crate::app::{fold, Dialog, LibFilter, LibItem, MicroMusicApp, View};
 use crate::settings::name_of;
 use crate::skeleton;
 use crate::themes::{mix, th, GLOW};
-use crate::views::{
+use crate::views::{popup, 
     bold, chip_sized, cover, cover_play, drag_label, ic, icon_at, icon_button, icon_font, link_menu, logo, muted, nav, new_playlist, reveal, text, text_bold,
     Action, Actions, DragPlaylist, DragTrack,
 };
@@ -354,7 +354,7 @@ fn library_head(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
             if add.clicked() {
                 ui.memory_mut(|m| m.toggle_popup(id));
             }
-            egui::popup::popup_above_or_below_widget(ui, id, &add, egui::AboveOrBelow::Below, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+            popup(ui, id, &add, add.rect.center().x, false, egui::PopupCloseBehavior::CloseOnClick, |ui| {
                 ui.set_min_width(150.0);
                 ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
                 ui.with_layout(Layout::top_down_justified(Align::LEFT), |ui| {
