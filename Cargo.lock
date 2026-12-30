@@ -2041,7 +2041,7 @@ dependencies = [
 
 [[package]]
 name = "micromusic"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2065,7 +2065,9 @@ dependencies = [
  "tungstenite",
  "ureq",
  "url",
+ "webview2-com",
  "windows 0.44.0",
+ "windows-core",
  "winresource",
  "wry",
 ]

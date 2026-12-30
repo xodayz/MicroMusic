@@ -1,6 +1,6 @@
 ﻿[package]
 name = "micromusic"
-version = "0.7.0"
+version = "0.7.1"
 build = "build.rs"
 edition = "2021"
 description = "Reproductor ligero de Spotify escrito en Rust (egui + Web API + Spotify Soloist)"
@@ -38,6 +38,9 @@ windows = { version = "0.44", features = ["Win32_Foundation", "Win32_Graphics_Gd
 
 # YouTube Music: ventana de inicio de sesión, protecciones de su reproductor y sonido (AAC)
 tao = { version = "0.38", default-features = false, features = ["rwh_06"] }
+# La misma que usa wry: para no bloquear las cookies con las que Google le pasa la sesión a YouTube.
+webview2-com = "0.39"
+windows-core = "0.62"
 wry = { version = "0.58", default-features = false, features = ["os-webview"] }
 rquickjs = { version = "0.15", default-features = false, features = ["std"] }
 symphonia = { version = "0.5", default-features = false, features = ["aac", "isomp4"] }
