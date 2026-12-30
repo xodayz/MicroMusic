@@ -1,0 +1,6 @@
+{
+  "name": "micromusic-jam",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node --test test/*.test.js" }
+}

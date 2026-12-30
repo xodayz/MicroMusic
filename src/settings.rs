@@ -4,7 +4,8 @@
 use crate::api::User;
 use crate::app::{Dialog, MicroMusicApp};
 use crate::audio::{Gains, Status, BANDS, RANGE};
-use crate::config::{EqPreset, MAX_PRESETS};
+use crate::config::{EqPreset, Service, MAX_PRESETS};
+use crate::marks;
 use crate::themes::{self, th};
 use crate::views::{bold, chip, ic, icon_at, muted, primary_button, switch_row, text, Action, Actions};
 use egui::{pos2, vec2, Align, Align2, CursorIcon, FontId, Layout, Rect, ScrollArea, Sense, Stroke, Ui, UiBuilder, Vec2};
@@ -33,6 +34,12 @@ const TABS: [(Tab, char, &str); 6] = [
 const WIDTH: f32 = 600.0;
 const ROW: f32 = 52.0;
 
+/// Con YouTube Music no hay códigos que configurar.
+fn tabs(app: &MicroMusicApp) -> impl Iterator<Item = (Tab, char, &'static str)> {
+    let youtube = app.youtube();
+    TABS.into_iter().filter(move |t| !youtube || t.0 != Tab::Connection)
+}
+
 pub fn view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
     let area = ui.available_rect_before_wrap();
     let wide = area.width() >= 640.0;
@@ -42,7 +49,7 @@ pub fn view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
             ui.label(bold("Ajustes", 28.0));
             ui.add_space(8.0);
             ui.spacing_mut().item_spacing.y = 2.0;
-            for (tab, icon, label) in TABS {
+            for (tab, icon, label) in tabs(app) {
                 if crate::nav::item(ui, icon, label, app.tab == tab).clicked() {
                     app.tab = tab;
                 }
@@ -53,7 +60,7 @@ pub fn view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
         ui.label(bold("Ajustes", 28.0));
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-            for (tab, _, label) in TABS {
+            for (tab, _, label) in tabs(app) {
                 if chip(ui, label, app.tab == tab).clicked() {
                     app.tab = tab;
                 }
@@ -142,36 +149,43 @@ fn field(ui: &mut Ui, title: &str, value: &mut String, secret: bool) {
 // ── Apartados ──
 
 fn general(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
-    group(ui, "Cuenta", |ui| match (&app.user, app.login_pending) {
-        (Some(u), false) => {
-            let counted = !app.stats.is_empty();
-            row(ui, name_of(u), if counted { "Al cerrar sesión se borran tus estadísticas." } else { "Conectado a Spotify" }, |ui| {
-                if ui.button("Cerrar sesión").clicked() {
-                    actions.push(Action::Logout);
+    let youtube = app.youtube();
+    let fused = app.config.fused;
+    let both = app.linked(Service::Spotify) && app.linked(Service::Youtube);
+    group(ui, "Tus cuentas", |ui| {
+        for s in [Service::Spotify, Service::Youtube] {
+            account(app, ui, s, actions);
+            divider(ui);
+        }
+        if both {
+            let mut on = fused;
+            if toggle(ui, &mut on, "Fusionar servicios", "Junta tus playlists, las búsquedas, las recomendaciones y la cola.") {
+                actions.push(Action::Fuse(on));
+            }
+        } else {
+            row(ui, "Fusionar servicios", "Conecta los dos para poder juntarlos.", |_| {});
+        }
+        divider(ui);
+        // De derecha a izquierda.
+        let order = [Service::Youtube, Service::Spotify];
+        if fused {
+            row(ui, "Servicio preferido", "El que suena si una canción está en los dos.", |ui| {
+                for s in order {
+                    if chip(ui, s.name(), app.config.preferred == s).clicked() {
+                        actions.push(Action::Prefer(s));
+                    }
                 }
             });
-            divider(ui);
-            row(ui, "Permiso de acceso", "Dura 6 meses. Renovarlo vuelve a empezar la cuenta.", |ui| {
-                if ui.button("Renovar").clicked() {
-                    actions.push(Action::Login);
+        } else {
+            row(ui, "Escuchar con", "", |ui| {
+                for s in order {
+                    if chip(ui, s.name(), app.config.service == s).clicked() {
+                        actions.push(Action::Service(s));
+                    }
                 }
             });
         }
-        (_, true) => row(ui, "Acepta en el navegador…", "", |ui| {
-            ui.spinner();
-        }),
-        (None, false) if !app.config.client_id.trim().is_empty() => row(ui, "Sin conectar", "", |ui| {
-            if primary_button(ui, "Entrar con Spotify").clicked() {
-                actions.push(Action::Login);
-            }
-        }),
-        _ => row(ui, "Sin conectar", "Falta el Client ID.", |ui| {
-            if ui.button("Abrir la guía").clicked() {
-                actions.push(Action::OpenSetup);
-            }
-        }),
     });
-
     group(ui, "Tu DJ", |ui| {
         let detail = "Envía nombres de artistas a MusicBrainz y ListenBrainz, no tu cuenta.";
         if toggle(ui, &mut app.config.similar_artists, "Incluir artistas parecidos", detail) {
@@ -193,7 +207,52 @@ fn general(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
             app.config.save();
         }
     });
-    ui.label(muted("Contenido servido por Spotify. MicroMusic no es un producto de Spotify.").size(12.0));
+    ui.label(muted(if fused {
+        "MicroMusic no es un producto de Spotify, de YouTube ni de Google. Un cambio de YouTube puede hacer que deje de sonar hasta la siguiente actualización."
+    } else if youtube {
+        "MicroMusic no es un producto de YouTube ni de Google. Un cambio suyo puede hacer que deje de sonar hasta la siguiente actualización."
+    } else {
+        "Contenido servido por Spotify. MicroMusic no es un producto de Spotify."
+    }).size(12.0));
+}
+
+/// La cuenta de un servicio: quién eres y cómo entrar o salir.
+fn account(app: &MicroMusicApp, ui: &mut Ui, s: Service, actions: &mut Actions) {
+    let tube = s == Service::Youtube;
+    let entering = app.login_pending && app.login_of == s;
+    let (fused, linked) = (app.config.fused, app.linked(s));
+    let user = match (fused, tube) {
+        (true, true) => app.tube_user.as_ref(),
+        (true, false) => app.user.as_ref(),
+        _ => app.user.as_ref().filter(|_| app.config.service == s),
+    };
+    let detail = match user {
+        _ if entering && tube => "Entra en la ventana de Google…",
+        _ if entering => "Acepta en el navegador…",
+        _ if !linked => "Sin conectar",
+        Some(u) => name_of(u),
+        None => "Conectada",
+    };
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+    marks::service(ui.painter(), pos2(r.left() + marks::SIZE / 2.0, r.center().y), s, 1.0);
+    let mut inner = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_max(pos2(r.left() + marks::SIZE + 14.0, r.top()), r.max)));
+    row(&mut inner, s.name(), detail, |ui| {
+        if entering {
+            ui.spinner();
+        } else if !linked {
+            if primary_button(ui, "Conectar").clicked() {
+                actions.push(Action::Link(s));
+            }
+        } else {
+            if ui.button("Cerrar sesión").on_hover_text("También borra tus estadísticas de este servicio").clicked() {
+                actions.push(Action::Unlink(s));
+            }
+            // El permiso de Spotify dura 6 meses.
+            if !tube && (fused || app.config.service == s) && ui.button("Renovar acceso").on_hover_text("El permiso dura 6 meses. Renovarlo vuelve a empezar la cuenta.").clicked() {
+                actions.push(Action::Login);
+            }
+        }
+    });
 }
 
 pub(crate) fn name_of(u: &User) -> &str {
@@ -252,6 +311,31 @@ pub(crate) fn palettes(app: &mut MicroMusicApp, ui: &mut Ui) {
 }
 
 fn player(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
+    if app.youtube() || app.config.fused {
+        group(ui, if app.config.fused { "Sonido de YouTube Music" } else { "Sonido" }, |ui| {
+            let mut on = app.config.youtube_even;
+            if toggle(ui, &mut on, "Igualar entre canciones", "Todas al mismo nivel, el que usa Spotify.") {
+                app.set_even(on);
+            }
+            divider(ui);
+            let detail = if app.config.fused { "Entre dos de Spotify lo decide Spotify." } else { "Mezcla el final de cada canción con la siguiente." };
+            row(ui, "Crossfade", detail, |ui| {
+                let s = app.config.crossfade;
+                ui.add_sized(vec2(64.0, 20.0), egui::Label::new(if s == 0 { "Apagado".to_owned() } else { format!("{s} s") }));
+                ui.spacing_mut().slider_width = 150.0;
+                let r = ui.add(egui::Slider::new(&mut app.config.crossfade, 0..=12).show_value(false));
+                if app.config.crossfade != s {
+                    app.apply_cross();
+                }
+                if r.drag_stopped() || r.lost_focus() || r.changed() && !r.dragged() {
+                    app.config.save();
+                }
+            });
+        });
+    }
+    if app.youtube() {
+        return;
+    }
     let state = match (app.soloist.is_some(), app.sol.connected, app.sol.logged_in, app.sol.is_active) {
         _ if app.updating => "Actualizando…",
         (false, ..) => "Detenido",
@@ -291,7 +375,7 @@ fn player(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
         }
     });
 
-    group(ui, "Sonido", |ui| {
+    group(ui, if app.config.fused { "Sonido de Spotify" } else { "Sonido" }, |ui| {
         row(ui, "Igualar entre canciones", "", |ui| {
             let label = |n: &str| match n {
                 "off" => "Desactivado",
@@ -313,6 +397,10 @@ fn player(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
         divider(ui);
         if app.soloist.as_ref().is_some_and(|s| !s.can_exclusive) {
             row(ui, "Modo exclusivo", "Necesita un reproductor más nuevo: pulsa «Actualizar», arriba.", |_| {});
+            return;
+        }
+        if app.config.fused {
+            row(ui, "Modo exclusivo", "No se puede con los servicios fusionados: YouTube Music se quedaría sin sonido.", |_| {});
             return;
         }
         let mut on = app.config.exclusive;

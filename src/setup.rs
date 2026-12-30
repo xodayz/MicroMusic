@@ -1,10 +1,11 @@
 //! Guía de la primera vez: lleva de la mano desde cero hasta que suena la música.
 //!
 //! Se abre sola mientras no se haya terminado (o saltado) y recuerda el paso por si se cierra
-//! la app a medias. Los dibujos imitan las páginas de Spotify y señalan dónde pulsar.
+//! la app a medias. Con YouTube Music solo hay que entrar en la cuenta. Los dibujos imitan las páginas de Spotify y señalan dónde pulsar.
 
 use crate::app::MicroMusicApp;
 use crate::auth::REDIRECT_URI;
+use crate::config::Service;
 use crate::themes::{th, DANGER};
 use crate::settings::palettes;
 use crate::views::{bold, logo, muted, primary_button};
@@ -27,17 +28,25 @@ const TITLES: [&str; 8] = [
     "¡Todo listo!",
 ];
 const LAST: usize = TITLES.len() - 1;
+const LOGIN: usize = 4;
 
 #[derive(Default)]
 pub struct Setup {
     pub step: usize,
+    /// Aún no se ha dicho de dónde sale la música.
+    undecided: bool,
     /// Qué botón "Copiar" se acaba de pulsar, para enseñar "Copiado".
     copied: Option<(&'static str, Instant)>,
 }
 
 impl Setup {
     pub fn at(step: usize) -> Self {
-        Self { step: step.min(LAST), copied: None }
+        Self { step: step.min(LAST), ..Default::default() }
+    }
+
+    /// La primera vez hay que elegir servicio.
+    pub fn first() -> Self {
+        Self { undecided: true, ..Default::default() }
     }
 }
 
@@ -82,6 +91,10 @@ pub fn draw(app: &mut MicroMusicApp, ctx: &egui::Context) {
             ui.label(bold("MicroMusic", 17.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(crate::frame::reserved(ui.ctx()));
+                // Con YouTube Music hay un solo paso: no hace falta contarlos.
+                if app.youtube() || app.setup.as_ref().is_some_and(|s| s.undecided) {
+                    return;
+                }
                 if (1..LAST).contains(&step) {
                     ui.label(muted(format!("Paso {step} de {}", LAST - 1)));
                 }
@@ -99,7 +112,7 @@ pub fn draw(app: &mut MicroMusicApp, ctx: &egui::Context) {
     egui::TopBottomPanel::bottom("guia-botones").show_separator_line(false).frame(egui::Frame::default().fill(th().sidebar).inner_margin(margin(28, 14))).show(ctx, |ui| {
         ui.horizontal(|ui| {
             if step > 0 && ui.add(egui::Button::new("Atrás").min_size(vec2(90.0, 34.0))).clicked() {
-                go(app, step - 1);
+                go(app, if app.youtube() { if step == LAST { LOGIN } else { 0 } } else { step - 1 });
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let label = match step {
@@ -116,7 +129,7 @@ pub fn draw(app: &mut MicroMusicApp, ctx: &egui::Context) {
                     Some(why) => {
                         ui.label(muted(why));
                     }
-                    None if step == 0 => {
+                    None if step == 0 && !app.youtube() => {
                         if ui.link("Ya sé configurarlo, saltar la guía").clicked() {
                             finish(app);
                             app.navigate(crate::app::View::Settings);
@@ -133,7 +146,8 @@ pub fn draw(app: &mut MicroMusicApp, ctx: &egui::Context) {
 
     egui::CentralPanel::default().frame(egui::Frame::default().fill(th().bg).inner_margin(margin(28, 20))).show(ctx, |ui| {
         ScrollArea::vertical().id_salt(("guia", step)).auto_shrink([false, false]).show(ui, |ui| match step {
-            0 => welcome(ui),
+            0 => welcome(app, ui),
+            LOGIN if app.youtube() => login_google(app, ui),
             LAST => done(app, ui),
             _ => {
                 ui.label(bold(TITLES[step], 27.0));
@@ -177,6 +191,7 @@ pub fn draw(app: &mut MicroMusicApp, ctx: &egui::Context) {
 /// Motivo por el que todavía no se puede avanzar.
 fn blocked(app: &MicroMusicApp, step: usize) -> Option<&'static str> {
     match step {
+        0 if app.setup.as_ref().is_some_and(|s| s.undecided) => Some("Elige uno para empezar"),
         3 => check_client_id(&app.draft.client_id).err().map(|_| "Falta pegar el Client ID"),
         4 if app.user.is_none() => Some("Falta entrar con tu cuenta"),
         5 => check_key(&app.draft.soloist_api_key, &app.config.client_id).err().map(|_| "Falta pegar la clave"),
@@ -186,9 +201,7 @@ fn blocked(app: &MicroMusicApp, step: usize) -> Option<&'static str> {
 }
 
 fn go(app: &mut MicroMusicApp, step: usize) {
-    if app.login_pending {
-        crate::auth::cancel_login();
-    }
+    app.cancel_login();
     app.setup = Some(Setup::at(step));
     app.config.setup_step = step;
     app.draft.setup_step = step;
@@ -196,6 +209,9 @@ fn go(app: &mut MicroMusicApp, step: usize) {
 }
 
 fn next(app: &mut MicroMusicApp, step: usize) {
+    if app.youtube() && step != LAST {
+        return go(app, if step == 0 { LOGIN } else { LAST });
+    }
     match step {
         3 => {
             let id = app.draft.client_id.trim().to_owned();
@@ -320,18 +336,96 @@ fn paste_field(ui: &mut Ui, value: &mut String, hint: &str, secret: bool, check:
 
 // ───────────────────────────── Pasos ─────────────────────────────
 
-fn welcome(ui: &mut Ui) {
+/// Tarjeta grande para elegir. `true` si se acaba de pulsar.
+fn choice(ui: &mut Ui, w: f32, title: &str, detail: &str, on: bool) -> bool {
+    let (r, resp) = ui.allocate_exact_size(vec2(w, 78.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, title));
+    let fill = if on || resp.hovered() { th().selected } else { th().field };
+    ui.painter().rect_filled(r, 10.0, fill);
+    if on {
+        ui.painter().rect_stroke(r, 10.0, Stroke::new(2.0_f32, th().accent), egui::StrokeKind::Inside);
+    }
+    let bold_font = FontId::new(18.0, FontFamily::Name("bold".into()));
+    ui.painter().text(r.min + vec2(18.0, 16.0), Align2::LEFT_TOP, title, bold_font, th().text);
+    ui.painter().text(r.min + vec2(18.0, 44.0), Align2::LEFT_TOP, detail, FontId::proportional(13.0), th().muted);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+/// El único paso de YouTube Music.
+fn login_google(app: &mut MicroMusicApp, ui: &mut Ui) {
+    ui.set_max_width(560.0);
+    ui.label(bold(TITLES[LOGIN], 27.0));
+    ui.add_space(10.0);
+    if let Some(u) = &app.user {
+        ui.label(bold(format!("✔ Conectado como {}", crate::settings::name_of(u)), 18.0).color(th().accent));
+        ui.label("Pulsa «Siguiente» para continuar.");
+        return;
+    }
+    let (mut start, mut cancel) = (false, false);
+    item(ui, 1, "Pulsa este botón. Se abrirá una ventana de Google:", |ui| {
+        if app.login_pending {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Esperando a que entres…");
+            });
+            cancel = ui.button("Cancelar").clicked();
+        } else {
+            start = primary_button(ui, "Entrar con Google").clicked();
+        }
+    });
+    item(ui, 2, "Entra con la cuenta que tiene Premium.", |_| {});
+    item(ui, 3, "La ventana se cierra sola al terminar.", |_| {});
+    ui.add_space(8.0);
+    ui.label(muted("La sesión se guarda cifrada en este PC, como en un navegador. Se borra al cerrar sesión en Ajustes."));
+    ui.label(muted("MicroMusic no es un producto de YouTube ni de Google. Un cambio suyo puede hacer que deje de sonar hasta la siguiente actualización."));
+    if start {
+        app.login();
+    }
+    if cancel {
+        app.cancel_login();
+    }
+}
+
+fn welcome(app: &mut MicroMusicApp, ui: &mut Ui) {
     ui.vertical_centered(|ui| {
         ui.add_space(26.0);
         let (r, _) = ui.allocate_exact_size(vec2(92.0, 92.0), Sense::hover());
         logo(ui, r);
         ui.add_space(12.0);
         ui.label(bold("Te damos la bienvenida a MicroMusic", 28.0));
-        ui.label(muted("Vamos a conectarlo con tu Spotify. Son 6 pasos cortos y solo se hace una vez.").size(15.0));
-        ui.add_space(24.0);
-        let w = 470.0_f32.min(ui.available_width());
+        ui.label(muted("¿Dónde tienes tu música? Puedes cambiarlo después en Ajustes.").size(15.0));
+        ui.add_space(20.0);
+        let w = 520.0_f32.min(ui.available_width());
+        let undecided = app.setup.as_ref().is_some_and(|s| s.undecided);
+        let mut chosen = None;
+        ui.allocate_ui_with_layout(vec2(w, 10.0), Layout::left_to_right(Align::Min), |ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            for (s, detail) in [(Service::Spotify, "6 pasos, una sola vez"), (Service::Youtube, "Entras con tu cuenta y ya está")] {
+                if choice(ui, (w - 14.0) / 2.0, s.name(), detail, !undecided && app.config.service == s) {
+                    chosen = Some(s);
+                }
+            }
+        });
+        if let Some(s) = chosen {
+            app.set_service(s);
+            app.setup = Some(Setup::at(0));
+        }
+        if undecided {
+            return;
+        }
+        ui.add_space(20.0);
         ui.allocate_ui_with_layout(vec2(w, 10.0), Layout::top_down(Align::Min), |ui| {
             ui.label(bold("Ten a mano:", 16.0));
+            if app.youtube() {
+                ui.add_space(6.0);
+                item(ui, 1, "Una cuenta con YouTube Music Premium o YouTube Premium.", |ui| {
+                    ui.label(muted("Sin Premium la música no suena aquí."));
+                });
+                item(ui, 2, "Tu correo y contraseña de Google.", |ui| {
+                    ui.label(muted("Los escribirás en la página de Google, no en MicroMusic."));
+                });
+                return;
+            }
             ui.add_space(6.0);
             item(ui, 1, "Una cuenta de Spotify Premium.", |ui| {
                 ui.label(muted("Con la cuenta gratis no funciona: lo exige Spotify."));
@@ -413,7 +507,7 @@ fn step_login(app: &mut MicroMusicApp, ui: &mut Ui) {
         app.login();
     }
     if cancel {
-        crate::auth::cancel_login();
+        app.cancel_login();
     }
     ui.add_space(4.0);
     egui::CollapsingHeader::new(bold("¿Te sale un error en el navegador?", 14.5)).show(ui, |ui| {
@@ -498,7 +592,9 @@ fn step_pair(app: &mut MicroMusicApp, ui: &mut Ui) {
 
 fn done(app: &mut MicroMusicApp, ui: &mut Ui) {
     ui.label(bold(TITLES[LAST], 27.0));
-    if app.sol.logged_in {
+    if app.youtube() {
+        ui.label("Tu música de YouTube Music ya está aquí. Elige tus colores:");
+    } else if app.sol.logged_in {
         ui.label("Ya puedes escuchar tu música sin abrir Spotify. Si quieres, elige tus colores:");
     } else {
         ui.label("Falta emparejar este PC para que suene aquí; te lo recordaremos arriba. Mientras, elige tus colores:");
@@ -506,7 +602,11 @@ fn done(app: &mut MicroMusicApp, ui: &mut Ui) {
     ui.add_space(10.0);
     palettes(app, ui);
     ui.add_space(8.0);
-    ui.label(muted("Puedes cambiarlos cuando quieras en Ajustes. Allí también está esta guía por si la necesitas."));
+    ui.label(muted(if app.youtube() {
+        "Puedes cambiarlos cuando quieras en Ajustes."
+    } else {
+        "Puedes cambiarlos cuando quieras en Ajustes. Allí también está esta guía por si la necesitas."
+    }));
 }
 
 // ───────────────────────────── Dibujos ─────────────────────────────

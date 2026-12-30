@@ -1,13 +1,56 @@
 //! Configuración persistente (en `%APPDATA%\MicroMusic` en Windows).
 
+use crate::fusion;
 use crate::audio::Gains;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+/// De dónde sale la música. Nunca se mezclan los dos.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Service {
+    #[default]
+    Spotify,
+    Youtube,
+}
+
+impl Service {
+    pub fn other(self) -> Self {
+        match self {
+            Self::Spotify => Self::Youtube,
+            Self::Youtube => Self::Spotify,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Spotify => "Spotify",
+            Self::Youtube => "YouTube Music",
+        }
+    }
+}
 
 /// Ajustes que el usuario rellena en la pantalla "Ajustes".
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Config {
+    pub service: Service,
+    /// Los dos servicios juntos (ver `fusion.rs`). `service` es el que queda si se separan.
+    pub fused: bool,
+    /// Con los dos juntos, de cuál se toca lo que está en ambos.
+    pub preferred: Service,
+    /// Con el que se entra a los Jams.
+    pub nick: String,
+    /// Volumen con YouTube Music (el de Spotify lo recuerda su reproductor).
+    pub youtube_volume: u8,
+    /// Igualar el volumen entre canciones de YouTube Music.
+    pub youtube_even: bool,
+    /// Segundos que se mezclan el final de una canción y el principio de la siguiente.
+    pub crossfade: u8,
+    /// Contar los minutos escuchados con YouTube Music.
+    pub youtube_stats: bool,
+    /// Las carpetas del servicio que no se está usando.
+    pub parked_folders: Vec<Folder>,
     /// Client ID de tu app en developer.spotify.com/dashboard.
     pub client_id: String,
     /// Ruta a soloist.exe (vacío = no usar Soloist, solo modo mando a distancia).
@@ -78,6 +121,15 @@ pub const MAX_PRESETS: usize = 5;
 impl Default for Config {
     fn default() -> Self {
         Self {
+            service: Service::Spotify,
+            fused: false,
+            preferred: Service::Spotify,
+            nick: String::new(),
+            youtube_volume: 60,
+            youtube_even: true,
+            crossfade: 0,
+            youtube_stats: false,
+            parked_folders: Vec::new(),
             client_id: String::new(),
             soloist_path: String::new(),
             soloist_api_key: String::new(),
@@ -154,6 +206,21 @@ pub(crate) fn remove_data(name: &str) {
 }
 
 impl Config {
+    /// Junta los servicios, y con ellos sus carpetas.
+    pub fn fuse(&mut self) {
+        if !std::mem::replace(&mut self.fused, true) {
+            self.folders = fusion::join_folders(std::mem::take(&mut self.folders), std::mem::take(&mut self.parked_folders));
+        }
+    }
+
+    /// Los separa y sigue con `keep`.
+    pub fn split(&mut self, keep: Service) {
+        if std::mem::replace(&mut self.fused, false) {
+            self.service = keep;
+            (self.folders, self.parked_folders) = fusion::split_folders(std::mem::take(&mut self.folders), keep);
+        }
+    }
+
     pub fn load() -> Self {
         load_json("config.json")
     }
@@ -207,6 +274,7 @@ mod tests {
     #[test]
     fn reads_older_settings() {
         let c: Config = serde_json::from_str(r#"{"device_name":"Salón","eq_on":true}"#).unwrap();
+        assert_eq!((c.service, c.youtube_volume), (Service::Spotify, 60));
         assert_eq!((c.device_name.as_str(), c.eq_on, c.exclusive, c.stats, c.folders.len()), ("Salón", true, false, false, 0));
     }
 }

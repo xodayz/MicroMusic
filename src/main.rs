@@ -24,6 +24,7 @@
 //! - `profile` : tu perfil y tus estadísticas.
 //! - `settings`: la pantalla de ajustes, con el ecualizador.
 //! - `vinyl`   : el disco y el vúmetro de la vista grande.
+//! - `youtube` : YouTube Music como alternativa a Spotify.
 
 mod api;
 mod app;
@@ -35,10 +36,15 @@ mod covers;
 mod dj;
 mod emoji;
 mod frame;
+mod fusion;
+mod jam;
+mod link;
+mod marks;
 mod mdns;
 mod media;
 mod nav;
 mod news;
+mod partner;
 mod picture;
 mod profile;
 mod release;
@@ -55,23 +61,62 @@ mod updater;
 mod views;
 mod vinyl;
 mod wasapi;
+mod youtube;
 
 /// Puerto local que solo puede tener abierto un MicroMusic a la vez.
 const INSTANCE_PORT: u16 = 48_731;
 
+fn instance_port() -> Option<u16> {
+    #[cfg(feature = "pruebas")]
+    if let Some(p) = std::env::var("MICROMUSIC_PUERTO").ok().and_then(|p| p.parse().ok()) {
+        return Some(p);
+    }
+    config::custom_dir().is_none().then_some(INSTANCE_PORT)
+}
+
 fn main() -> eframe::Result<()> {
+    let invited = link::from_args(std::env::args());
+    // Lo que venga en un enlace no es una orden: solo se miran cuando se abre sin él.
+    let has = |flag: &str| invited.is_none() && std::env::args().any(|a| a == flag);
     // El instalador usa esto para dejar listo el reproductor de Spotify, sin abrir ventana.
-    if std::env::args().any(|a| a == "--instalar-reproductor") {
+    if has("--instalar-reproductor") {
         std::process::exit(if updater::ensure_installed().is_ok() { 0 } else { 1 });
     }
+    // La ventana de Google se abre en un proceso aparte.
+    if has(youtube::login::FLAG) {
+        std::process::exit(youtube::login::window());
+    }
+    #[cfg(feature = "pruebas")]
+    if let Some(id) = std::env::args().skip_while(|a| a != "--probar-youtube").nth(1) {
+        let r = youtube::probe::run(&id, 12.0, 0.25);
+        if let Err(e) = &r {
+            println!("FALLO: {e:#}");
+        }
+        std::process::exit(r.is_err() as i32);
+    }
+    #[cfg(feature = "pruebas")]
+    if std::env::args().any(|a| a == "--revisar-youtube") {
+        std::process::exit(youtube::probe::review().map_err(|e| println!("FALLO: {e:#}")).is_err() as i32);
+    }
+    #[cfg(feature = "pruebas")]
+    if let Some(list) = std::env::args().skip_while(|a| a != "--volcar-youtube").nth(1) {
+        std::process::exit(youtube::probe::dump(&list).map_err(|e| println!("FALLO: {e:#}")).is_err() as i32);
+    }
     // Dos MicroMusic a la vez se pelearían por el mismo reproductor.
-    let instance = match std::net::TcpListener::bind(("127.0.0.1", INSTANCE_PORT)) {
-        _ if config::custom_dir().is_some() => None,
-        Ok(l) => Some(l),
-        // Ya hay uno abierto: le pedimos que se muestre y salimos.
-        Err(_) if std::net::TcpStream::connect(("127.0.0.1", INSTANCE_PORT)).is_ok() => return Ok(()),
-        Err(_) => None,
-    };
+    let invited = invited.flatten();
+    let port = instance_port();
+    let instance = port.and_then(|p| std::net::TcpListener::bind(("127.0.0.1", p)).ok());
+    if let (None, Some(p)) = (&instance, port) {
+        // Ya hay uno abierto: le pedimos que se muestre (y le damos la invitación) y salimos.
+        if let Ok(open) = std::net::TcpStream::connect(("127.0.0.1", p)) {
+            link::hand_over(open, invited.as_deref());
+            return Ok(());
+        }
+    }
+    link::keep(invited);
+    if config::custom_dir().is_none() && jam::available() {
+        link::register();
+    }
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-128.png")).unwrap_or_default();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -95,7 +140,8 @@ fn main() -> eframe::Result<()> {
             if let Some(listener) = instance {
                 let ctx = cc.egui_ctx.clone();
                 std::thread::spawn(move || {
-                    for _ in listener.incoming() {
+                    for other in listener.incoming() {
+                        link::keep(other.ok().and_then(link::receive));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                         ctx.request_repaint();

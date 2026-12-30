@@ -132,7 +132,7 @@ fn list(ui: &mut Ui, title: Option<&str>, cover: bool, album: bool) {
     }
     ui.add_space(8.0);
     // En una ventana estrecha el buscador baja a su propia línea (ver `tracks_header`).
-    if ui.available_width() < 600.0 && matches!(title, None | Some("Lo que más escuchas")) {
+    if ui.available_width() < 600.0 && matches!(title, None | Some("Lo que más escuchas" | "Historial")) {
         ui.add_space(32.0);
     }
     list_body(ui, cover, album);
@@ -179,7 +179,7 @@ pub fn view(app: &MicroMusicApp, ui: &mut Ui) {
                     line(ui, 210.0, 16.0);
                 });
             });
-            section(ui, "Lo que más escuchas");
+            section(ui, if app.youtube() { "Lo que has escuchado hace poco" } else { "Lo que más escuchas" });
             ui.add_space(40.0);
             cards(ui, true, true);
             ui.add_space(SHELF_BAR);
@@ -202,7 +202,7 @@ pub fn view(app: &MicroMusicApp, ui: &mut Ui) {
             cards(ui, true, false);
         }
         View::Liked => list(ui, Some("Canciones que te gustan"), true, true),
-        View::Top => list(ui, Some("Lo que más escuchas"), true, true),
+        View::Top => list(ui, Some(if app.youtube() { "Historial" } else { "Lo que más escuchas" }), true, true),
         View::Episodes => list(ui, Some("Tus episodios"), true, false),
         View::Album(_) => list(ui, None, false, false),
         View::Show(_) => list(ui, None, true, false),

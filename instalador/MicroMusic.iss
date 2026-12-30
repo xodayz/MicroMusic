@@ -38,8 +38,8 @@ Name: "es"; MessagesFile: "compiler:Languages\Spanish.isl"
 
 [Messages]
 es.WelcomeLabel1=Vamos a instalar MicroMusic
-es.WelcomeLabel2=Se instalará [name/ver] y el reproductor oficial de Spotify, que se descarga de su web.%n%nTarda menos de un minuto. Necesitas internet y una cuenta de Spotify Premium.%n%nAl terminar, una guía te ayudará a conectar tu cuenta paso a paso.
-es.FinishedLabel=MicroMusic ya está instalado. La primera vez que se abra te guiará para conectar tu cuenta de Spotify.
+es.WelcomeLabel2=Se instalará [name/ver] y el reproductor oficial de Spotify, que se descarga de su web.%n%nTarda menos de un minuto. Necesitas internet y una cuenta Premium de Spotify o de YouTube Music.%n%nAl terminar, una guía te ayudará a conectar tu cuenta paso a paso.
+es.FinishedLabel=MicroMusic ya está instalado. La primera vez que se abra te guiará para conectar tu cuenta de Spotify o de YouTube Music.
 
 [Tasks]
 Name: "escritorio"; Description: "Crear un icono en el escritorio"; GroupDescription: "Accesos directos:"
@@ -47,6 +47,10 @@ Name: "escritorio"; Description: "Crear un icono en el escritorio"; GroupDescrip
 [Files]
 Source: "{#Exe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\fonts\OFL.txt"; DestDir: "{app}"; DestName: "Licencia fuente LT Saeada.txt"; Flags: ignoreversion
+
+[Registry]
+; Los enlaces micromusic:// los apunta la app al abrirse; aquí solo se borran al desinstalar.
+Root: HKCU; Subkey: "Software\Classes\micromusic"; Flags: dontcreatekey uninsdeletekey
 
 [Icons]
 Name: "{autoprograms}\MicroMusic"; Filename: "{app}\micromusic.exe"
@@ -90,7 +94,7 @@ begin
     CloseApp;
   if (CurUninstallStep = usPostUninstall) and (not UninstallSilent) then
     if DirExists(ExpandConstant('{userappdata}\MicroMusic')) then
-      if MsgBox('¿Borrar también tus ajustes, tu sesión de Spotify y el reproductor descargado?' + #13#10#13#10 +
+      if MsgBox('¿Borrar también tus ajustes, tus sesiones y el reproductor descargado?' + #13#10#13#10 +
         'Pulsa «No» si piensas volver a instalar MicroMusic.', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
         DelTree(ExpandConstant('{userappdata}\MicroMusic'), True, True, True);
 end;

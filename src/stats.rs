@@ -2,14 +2,13 @@
 //!
 //! Está apagado hasta que el usuario lo activa: las normas de Spotify para desarrolladores no
 //! permiten llevar estadísticas de uso. Por eso tampoco se apunta qué suena, solo cuánto, se
-//! olvida lo de hace más de un año y se borra todo al cerrar sesión.
+//! olvida lo de hace más de un año y se borra todo al cerrar sesión. Cada servicio lleva su cuenta.
 
-use crate::config::{load_json, remove_data, save_compact};
+use crate::config::{load_json, remove_data, save_compact, Service};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-const FILE: &str = "stats.json";
 /// Días que se recuerdan.
 const KEEP: i32 = 366;
 /// Un hueco mayor entre dos avisos es que el PC estuvo suspendido: no se cuenta.
@@ -26,6 +25,8 @@ type Hours = BTreeMap<u8, u32>;
 #[serde(default)]
 pub struct Stats {
     days: BTreeMap<i32, Hours>,
+    #[serde(skip)]
+    of: Service,
     /// Último aviso, si entonces sonaba música.
     #[serde(skip)]
     last: Option<Instant>,
@@ -51,9 +52,16 @@ pub struct Bar {
     pub secs: u32,
 }
 
+fn file(of: Service) -> &'static str {
+    match of {
+        Service::Spotify => "stats.json",
+        Service::Youtube => "stats-youtube.json",
+    }
+}
+
 impl Stats {
-    pub fn load() -> Self {
-        load_json(FILE)
+    pub fn load(of: Service) -> Self {
+        Self { of, ..load_json(file(of)) }
     }
 
     /// Se llama a menudo; suma lo que haya pasado desde la vez anterior si sonaba música.
@@ -84,13 +92,22 @@ impl Stats {
 
     fn save(&mut self) {
         self.unsaved = 0;
-        save_compact(FILE, self);
+        save_compact(file(self.of), self);
     }
 
     pub fn clear(&mut self) {
+        *self = Self { of: self.of, ..Self::default() };
+        remove_data(file(self.of));
+    }
 
-        *self = Self::default();
-        remove_data(FILE);
+    /// Lo de los dos servicios junto, para enseñarlo.
+    pub fn sum(&self, other: Option<&Self>) -> Self {
+        let mut all = Self { of: self.of, days: self.days.clone(), ..Self::default() };
+        for (day, hours) in other.iter().flat_map(|o| &o.days) {
+            let to = all.days.entry(*day).or_default();
+            hours.iter().for_each(|(h, s)| *to.entry(*h).or_default() += s);
+        }
+        all
     }
 
     pub fn is_empty(&self) -> bool {
@@ -239,6 +256,12 @@ mod tests {
         s.tick(true, at(9_000_000), (TODAY, 12));
         assert_eq!(s.secs(TODAY), 3, "ni la pausa ni el PC suspendido cuentan");
 
+    }
+
+    #[test]
+    fn sums_two_services() {
+        let s = with(&[(TODAY, 9, 40), (TODAY - 1, 9, 5)]).sum(Some(&with(&[(TODAY, 9, 20), (TODAY, 10, 7)])));
+        assert_eq!((s.secs(TODAY), s.secs(TODAY - 1), s.days[&TODAY][&9]), (67, 5, 60));
     }
 
     #[test]

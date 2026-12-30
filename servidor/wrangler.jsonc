@@ -1,0 +1,11 @@
+{
+  // Las salas de Jam de MicroMusic. Se publica con: npx wrangler deploy
+  "name": "micromusic-jam",
+  "main": "src/index.js",
+  "compatibility_date": "2026-04-07",
+  "workers_dev": true,
+  // Sin registros: nadie necesita saber quién escucha qué.
+  "observability": { "enabled": false },
+  "durable_objects": { "bindings": [{ "name": "ROOMS", "class_name": "Room" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }]
+}

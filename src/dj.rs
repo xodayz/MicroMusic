@@ -52,13 +52,15 @@ pub fn mix(api: &Api, similar: bool, mut used: HashSet<String>) -> Result<Vec<Bl
         _ => Vec::new(),
     };
     let rng = &mut rand::thread_rng();
+    // YouTube Music no dice qué se escucha más: da el historial.
+    let first = if api.only_youtube() { "Lo que has escuchado hace poco" } else { "Tus canciones del último mes" };
 
     // Lo que ha sonado hace un momento no se repite.
     used.extend(recent.iter().take(15).map(|t| t.uri.clone()));
     let now_uris: HashSet<&str> = now.iter().map(|t| t.uri.as_str()).collect();
     let forgotten: Vec<Track> = before.iter().filter(|t| !now_uris.contains(t.uri.as_str())).cloned().collect();
     let familiar = [
-        Block { title: "Tus canciones del último mes".into(), tracks: pick(rng, &now, &mut used) },
+        Block { title: first.into(), tracks: pick(rng, &now, &mut used) },
         Block { title: "Las que escuchabas antes".into(), tracks: pick(rng, &forgotten, &mut used) },
         Block { title: "Canciones que te gustan".into(), tracks: pick(rng, &liked, &mut used) },
     ];
@@ -81,7 +83,7 @@ pub fn mix(api: &Api, similar: bool, mut used: HashSet<String>) -> Result<Vec<Bl
 
 /// Hasta `BLOCK` canciones al azar, sin repetir canción ni más de dos por artista.
 fn pick(rng: &mut impl Rng, from: &[Track], used: &mut HashSet<String>) -> Vec<Track> {
-    let mut order: Vec<&Track> = from.iter().filter(|t| !t.is_local && t.uri.starts_with("spotify:track:")).collect();
+    let mut order: Vec<&Track> = from.iter().filter(|t| t.is_song()).collect();
     order.shuffle(rng);
     let mut per_artist: HashMap<&str, u8> = HashMap::new();
     let mut out = Vec::new();

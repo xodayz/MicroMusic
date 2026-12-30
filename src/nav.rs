@@ -4,6 +4,7 @@
 use crate::app::{fold, Dialog, LibFilter, LibItem, MicroMusicApp, View};
 use crate::settings::name_of;
 use crate::skeleton;
+use crate::marks;
 use crate::themes::{mix, th, GLOW};
 use crate::views::{popup, 
     bold, chip_sized, cover, cover_play, drag_label, ic, icon_at, icon_button, icon_font, link_menu, logo, muted, nav, new_playlist, reveal, text, text_bold,
@@ -146,10 +147,11 @@ fn fade_line(ui: &mut Ui) {
 /// Opción de un menú vertical, también en Ajustes.
 pub fn item(ui: &mut Ui, icon: char, label: &str, selected: bool) -> Response {
     let wide = ui.available_width();
-    folding_item(ui, icon, label, selected, Fold { t: 0.0, wide })
+    folding_item(ui, icon, label, selected, 0.0, Fold { t: 0.0, wide })
 }
 
-fn folding_item(ui: &mut Ui, icon: char, label: &str, selected: bool, fold: Fold) -> Response {
+/// `taken`: lo que ocupa otra cosa a la derecha.
+fn folding_item(ui: &mut Ui, icon: char, label: &str, selected: bool, taken: f32, fold: Fold) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), fold.at(34.0, 40.0)), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, label));
     if selected || resp.hovered() || resp.has_focus() {
@@ -163,7 +165,7 @@ fn folding_item(ui: &mut Ui, icon: char, label: &str, selected: bool, fold: Fold
     if fold.small() {
         return resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(label);
     }
-    text(ui, pos2(x + 20.0, rect.center().y - 10.0), label, 14.0, fold.ink(color), fold.wide - 62.0);
+    text(ui, pos2(x + 20.0, rect.center().y - 10.0), label, 14.0, fold.ink(color), fold.wide - 62.0 - taken);
     if selected {
         ui.painter().text(pos2(rect.right() - 14.0, rect.center().y), Align2::CENTER_CENTER, ic::CHEVRON, icon_font(10.0), fold.ink(color));
     }
@@ -208,15 +210,21 @@ fn menu(app: &mut MicroMusicApp, ui: &mut Ui, fold: Fold, actions: &mut Actions)
     ui.add_space(4.0);
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
-        for (icon, label, view) in [
-            (ic::HOME, "Inicio", View::Home),
-            (ic::SEARCH, "Buscar", View::Search),
-            (ic::DJ, "Tu DJ", View::Dj),
-            (ic::HEART, "Canciones que te gustan", View::Liked),
-            (ic::TREND, "Lo que más escuchas", View::Top),
-        ] {
+        let mut list = vec![
+            (ic::HOME, "Inicio", View::Home, ""),
+            (ic::SEARCH, "Buscar", View::Search, ""),
+            (ic::DJ, "Tu DJ", View::Dj, ""),
+            (ic::HEART, "Canciones que te gustan", View::Liked, "spotify:"),
+            if app.youtube() { (ic::CLOCK, "Historial", View::Top, "") } else { (ic::TREND, "Lo que más escuchas", View::Top, "") },
+        ];
+        if app.config.fused {
+            // Cada servicio tiene su lista.
+            list.insert(4, (ic::HEART, "Canciones que te gustan", View::Playlist("LM".into()), "youtube:"));
+        }
+        for (icon, label, view, of) in list {
             let on = app.view == view;
-            let r = folding_item(ui, icon, label, on, fold);
+            let r = folding_item(ui, icon, label, on, marks::width(of, None), fold);
+            marks::paint(ui.painter(), pos2(r.rect.right() - if on { 26.0 } else { 8.0 }, r.rect.center().y), of, None, fold.words());
             if on {
                 marker(ui, r.rect.center().y, edge);
             }
@@ -292,6 +300,10 @@ fn chips(app: &mut MicroMusicApp, ui: &mut Ui) {
         ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
         ui.spacing_mut().button_padding = vec2(6.5, 3.0);
         for (label, f) in [("Playlists", LibFilter::Playlists), ("Álbumes", LibFilter::Albums), ("Artistas", LibFilter::Artists), ("Podcasts", LibFilter::Shows)] {
+            // Con YouTube Music la app no lleva podcasts.
+            if f == LibFilter::Shows && app.youtube() {
+                continue;
+            }
             let on = app.lib_filter == f;
             if chip_sized(ui, label, on, 12.0).clicked() {
                 app.lib_filter = if on { LibFilter::All } else { f };
@@ -557,7 +569,8 @@ fn library_row(app: &MicroMusicApp, ui: &mut Ui, it: &LibItem, inside: bool, fol
         ui.painter().rect_stroke(img.expand(2.0), 6.0, Stroke::new(2.0_f32, th().playing.gamma_multiply(fold.t)), egui::StrokeKind::Outside);
     }
     if fold.words() > 0.0 {
-        let w = fold.wide - 66.0 - indent;
+        let w = fold.wide - 66.0 - indent - marks::width(&it.uri, None);
+        marks::paint(ui.painter(), pos2(rect.right() - 8.0, rect.center().y), &it.uri, None, fold.words());
         text(ui, pos2(x + 30.0, rect.top() + 8.0), &it.title, 14.0, fold.ink(if playing { th().playing } else { th().text }), w);
         text(ui, pos2(x + 30.0, rect.top() + 28.0), &it.subtitle, 12.0, fold.ink(th().muted), w);
     }

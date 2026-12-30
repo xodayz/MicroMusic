@@ -235,6 +235,10 @@ impl Soloist {
         self.child.id()
     }
 
+    pub fn sender(&self) -> Sender<SoloistCommand> {
+        self.commands.clone()
+    }
+
     pub fn send(&self, cmd: SoloistCommand) {
         let _ = self.commands.send(cmd);
     }

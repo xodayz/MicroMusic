@@ -24,7 +24,12 @@ try {
     foreach ($exe in 'target\release\micromusic.exe', 'target\release\deps\micromusic.exe') {
         $viejo = $exe -replace '\.exe$', '-anterior.exe'
         if (Test-Path $viejo) { Remove-Item $viejo -ErrorAction SilentlyContinue }
-        if ((Test-Path $exe) -and -not (Test-Path $viejo)) { Move-Item $exe $viejo }
+        if ((Test-Path $exe) -and -not (Test-Path $viejo)) {
+            Move-Item $exe $viejo
+            # Se deja una copia en su sitio: sin ella el acceso directo no lleva a nada durante la
+            # compilación, y Windows ofrece borrarlo.
+            Copy-Item $viejo $exe
+        }
     }
     $ErrorActionPreference = 'Continue'
     # Sin esto, el .exe llevaría dentro las rutas de este PC (con el nombre de usuario).

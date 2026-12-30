@@ -5,12 +5,15 @@
 //! su línea del mezclador se baja a `DUCK` para que no se oiga dos veces. Lo que se toma llega
 //! con esa misma bajada, así que se vuelve a subir sin perder calidad (coma flotante).
 //!
+//! Con YouTube Music el sonido lo hace la propia app: pasa por `Direct` antes de salir y no hay
+//! que tomar nada de nadie.
+//!
 //! Todo ocurre en un hilo propio que duerme si nadie mira el vúmetro ni hay ecualizador.
 
 use crate::wasapi::{self, Capture, Frame, Output, Session, RATE};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
+use std::thread::{JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 pub const BANDS: [f32; 10] = [31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0];
@@ -21,6 +24,33 @@ pub type Gains = [f32; 10];
 /// Volumen de la línea de Soloist mientras se ecualiza (-48 dB). Una potencia de dos: volver a
 /// subirlo es exacto, y si se encuentra puesto al abrir la app es que se cerró de golpe.
 const DUCK: f32 = 1.0 / 256.0;
+/// Un cambio de volumen poco a poco, para el crossfade.
+#[derive(Clone, Copy)]
+struct Ramp {
+    from: f32,
+    to: f32,
+    start: Instant,
+    len: Duration,
+}
+
+impl Ramp {
+    /// Por dónde va y si ya llegó.
+    fn at(&self, now: Instant) -> (f32, bool) {
+        let x = now.saturating_duration_since(self.start).as_secs_f32() / self.len.as_secs_f32().max(0.001);
+        (self.from + (self.to - self.from) * if self.to > self.from { rise(x) } else { 1.0 - fall(x) }, x >= 1.0)
+    }
+}
+
+/// Las dos curvas del crossfade: la suma de potencias es siempre la misma, así que mientras se
+/// cruzan no se nota ni un bache ni una subida.
+pub fn rise(x: f32) -> f32 {
+    (x.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2).sin()
+}
+
+pub fn fall(x: f32) -> f32 {
+    (x.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2).cos()
+}
+
 /// Lo que se guarda en la salida para que no se corte (30 ms), y a partir de cuánto sobra.
 const CUSHION: u32 = RATE * 30 / 1000;
 const TOO_LATE: u32 = RATE * 120 / 1000;
@@ -47,6 +77,10 @@ struct Shared {
     eq: Mutex<Option<Gains>>,
     status: AtomicU8,
     levels: [AtomicU32; 2],
+    /// El sonido lo hace la app (ver `Direct`): el nivel y el ecualizador son los suyos.
+    direct: AtomicBool,
+    /// Soloist entra o sale poco a poco.
+    ramp: Mutex<Option<Ramp>>,
     /// Última vez que alguien miró el vúmetro.
     watched: Mutex<Option<Instant>>,
 }
@@ -62,6 +96,12 @@ impl Audio {
         let s = shared.clone();
         let thread = std::thread::Builder::new().name("audio".into()).spawn(move || run(&s)).ok();
         Self { shared, thread }
+    }
+
+    /// Para el sonido que hace la propia app.
+    pub fn direct(&self) -> Direct {
+        self.shared.direct.store(true, Relaxed);
+        Direct { shared: self.shared.clone(), eq: Equalizer::new([0.0; 10]), thread: self.thread.as_ref().map(|t| t.thread().clone()) }
     }
 
     pub fn attach(&self, pid: u32) {
@@ -122,6 +162,81 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Ecualizador y vúmetro del sonido que hace la propia app.
+pub struct Direct {
+    shared: Arc<Shared>,
+    eq: Equalizer,
+    /// El hilo que lleva la línea de Soloist.
+    thread: Option<Thread>,
+}
+
+/// La canción que se va durante un crossfade: el mismo ecualizador, con su propia memoria.
+pub struct Branch {
+    shared: Arc<Shared>,
+    eq: Equalizer,
+}
+
+impl Branch {
+    pub fn process(&mut self, frames: &mut [Frame], level: f32) {
+        let gains = *lock(&self.shared.eq);
+        self.eq.process(frames, gains.unwrap_or([0.0; 10]), level);
+    }
+}
+
+impl Direct {
+    /// Cambia de canción a otra con distinta frecuencia.
+    pub fn set_rate(&mut self, rate: u32) {
+        if self.eq.rate != rate as f64 {
+            self.eq.rate = rate as f64;
+            self.eq.tune();
+        }
+    }
+
+    /// Ecualiza, pone el volumen y devuelve el pico de cada canal.
+    pub fn process(&mut self, frames: &mut [Frame], level: f32) -> Frame {
+        let gains = *lock(&self.shared.eq);
+        self.shared.status.store(if gains.is_some() { Status::On } else { Status::Off } as u8, Relaxed);
+        self.eq.process(frames, gains.unwrap_or([0.0; 10]), level);
+        frames.iter().fold([0.0; 2], |p: Frame, f| [p[0].max(f[0].abs()), p[1].max(f[1].abs())])
+    }
+
+    /// Separa lo que suena para que se apague por su cuenta mientras entra otra.
+    pub fn split(&mut self) -> Branch {
+        let mut new = Equalizer::new([0.0; 10]);
+        new.rate = self.eq.rate;
+        Branch { shared: self.shared.clone(), eq: std::mem::replace(&mut self.eq, new) }
+    }
+
+    /// Lleva el volumen de Soloist (0 a 1) de un sitio a otro. Al llegar a 1 vuelve al suyo.
+    pub fn move_partner(&self, from: f32, to: f32, wait_ms: u64, len_ms: u64) {
+        *lock(&self.shared.ramp) = Some(Ramp { from, to, start: Instant::now() + Duration::from_millis(wait_ms), len: Duration::from_millis(len_ms) });
+        if let Some(t) = &self.thread {
+            t.unpark();
+        }
+    }
+
+    /// Con los dos servicios se turnan: `false` mientras suena Soloist.
+    pub fn take_over(&self, ours: bool) {
+        self.shared.direct.store(ours, Relaxed);
+    }
+
+    pub fn show(&self, peaks: Frame) {
+        if !self.shared.direct.load(Relaxed) {
+            return;
+        }
+        for (l, p) in self.shared.levels.iter().zip(peaks) {
+            l.store(p.to_bits(), Relaxed);
+        }
+    }
+}
+
+impl Drop for Direct {
+    fn drop(&mut self) {
+        self.show([0.0; 2]);
+        self.shared.direct.store(false, Relaxed);
+    }
+}
+
 // ── El hilo ──
 
 fn run(shared: &Shared) {
@@ -131,64 +246,92 @@ fn run(shared: &Shared) {
     let mut scanned = Instant::now();
     let mut engine: Option<Engine> = None;
     let mut retry_at = Instant::now();
+    let mut faded = Faded::default();
+    // Si suena la app y no Soloist, el estado lo cuenta ella.
+    let say = |s: Status| {
+        if !shared.direct.load(Relaxed) {
+            shared.status.store(s as u8, Relaxed);
+        }
+    };
     while !shared.stop.load(Relaxed) {
         let wanted = shared.pid.load(Relaxed);
         if wanted != pid {
             engine = None;
+            faded.restore(&sessions);
+            *lock(&shared.ramp) = None;
             sessions.clear();
             pid = wanted;
             retry_at = Instant::now();
             scanned = Instant::now() - RESCAN;
-            shared.status.store(Status::Off as u8, Relaxed);
+            say(Status::Off);
         }
         shared.attached.store(pid, Relaxed);
         if pid == 0 {
-            shared.levels.iter().for_each(|l| l.store(0, Relaxed));
+            if !shared.direct.load(Relaxed) {
+                shared.levels.iter().for_each(|l| l.store(0, Relaxed));
+            }
             std::thread::park_timeout(Duration::from_secs(5));
             continue;
         }
         let gains = *lock(&shared.eq);
         let watched = lock(&shared.watched).is_some_and(|t| t.elapsed() < Duration::from_millis(500));
-        let idle = gains.is_none() && !watched;
+        let ramp = lock(&shared.ramp).map(|r| (r.at(Instant::now()), r.to));
+        let idle = gains.is_none() && !watched && ramp.is_none();
 
         let lost = sessions.is_empty() || sessions.iter().any(|s| !s.alive());
-        if scanned.elapsed() >= RESCAN && (lost || !idle) {
+        // Soloist puede abrir su línea justo al empezar: hay que bajarla antes de que se oiga.
+        let pause = if ramp.is_some() { RESCAN / 5 } else { RESCAN };
+        if scanned.elapsed() >= pause && (lost || !idle) {
             scanned = Instant::now();
             sessions = Session::of(pid);
             match &mut engine {
                 Some(e) if e.device != wasapi::default_device() => engine = None,
                 Some(e) => e.duck(&sessions),
-                None => undo_leftover(&sessions),
+                None => {
+                    undo_leftover(&sessions);
+                    faded.undo_leftover(&sessions);
+                }
+            }
+        }
+        if let Some(((level, done), to)) = ramp {
+            if engine.is_none() {
+                faded.set(&sessions, level);
+            }
+            if done && to >= 1.0 {
+                faded.restore(&sessions);
+                lock(&shared.ramp).take_if(|r| r.at(Instant::now()).1 && r.to >= 1.0);
             }
         }
 
         match gains {
-            Some(g) if !sessions.is_empty() && engine.is_none() && Instant::now() >= retry_at => match Engine::start(pid, &sessions, g) {
+            Some(g) if !sessions.is_empty() && engine.is_none() && !faded.active() && Instant::now() >= retry_at => match Engine::start(pid, &sessions, g) {
                 Ok(e) => engine = Some(e),
                 Err(_) => {
-                    shared.status.store(Status::Failed as u8, Relaxed);
+                    say(Status::Failed);
                     retry_at = Instant::now() + Duration::from_secs(5);
                 }
             },
             None => {
                 engine = None;
-                shared.status.store(Status::Off as u8, Relaxed);
+                say(Status::Off);
             }
             _ => {}
         }
 
         let peaks = sessions.iter().map(Session::peaks).fold([0.0f32; 2], |a, b| [a[0].max(b[0]), a[1].max(b[1])]);
-        for (l, p) in shared.levels.iter().zip(peaks) {
-            l.store(p.to_bits(), Relaxed);
+        if !shared.direct.load(Relaxed) {
+            for (l, p) in shared.levels.iter().zip(peaks) {
+                l.store(p.to_bits(), Relaxed);
+            }
         }
 
         match (&mut engine, gains) {
-            (Some(e), Some(g)) => match e.step(g, peaks[0].max(peaks[1])) {
-                Ok(true) => shared.status.store(Status::On as u8, Relaxed),
+            (Some(e), Some(g)) => match e.step(g, ramp.map_or(1.0, |r| r.0 .0), peaks[0].max(peaks[1])) {
+                Ok(true) => say(Status::On),
                 // Suena, pero Windows nos da silencio: mejor dejarlo como estaba.
                 Ok(false) => {
                     engine = None;
-                    shared.status.store(Status::Failed as u8, Relaxed);
+                    say(Status::Failed);
                     retry_at = Instant::now() + Duration::from_secs(60);
                 }
                 // La salida desapareció (auriculares desconectados…): se vuelve a montar.
@@ -198,11 +341,58 @@ fn run(shared: &Shared) {
                 }
             },
             _ if idle => std::thread::park_timeout(RESCAN),
+            _ if ramp.is_some() => std::thread::sleep(Duration::from_millis(8)),
             _ => std::thread::sleep(Duration::from_millis(if sessions.is_empty() { 100 } else { 15 })),
         }
     }
     drop(engine);
+    faded.restore(&sessions);
     shared.attached.store(0, Relaxed);
+}
+
+/// La línea de Soloist mientras entra o sale. Windows recuerda el volumen de cada programa: el que
+/// tenía se apunta en un archivo por si la app se cierra de golpe a medias.
+#[derive(Default)]
+struct Faded {
+    before: Option<f32>,
+    checked: bool,
+}
+
+impl Faded {
+    fn note() -> std::path::PathBuf {
+        crate::config::app_dir().join("volumen-crossfade.txt")
+    }
+
+    fn active(&self) -> bool {
+        self.before.is_some()
+    }
+
+    fn set(&mut self, sessions: &[Session], level: f32) {
+        let Some(first) = sessions.first() else { return };
+        let before = *self.before.get_or_insert_with(|| {
+            let v = first.volume();
+            let _ = std::fs::write(Self::note(), v.to_string());
+            v
+        });
+        sessions.iter().for_each(|s| s.set_volume(before * level));
+    }
+
+    fn restore(&mut self, sessions: &[Session]) {
+        if let Some(v) = self.before.take() {
+            sessions.iter().for_each(|s| s.set_volume(v));
+            let _ = std::fs::remove_file(Self::note());
+        }
+    }
+
+    fn undo_leftover(&mut self, sessions: &[Session]) {
+        if self.active() || sessions.is_empty() || std::mem::replace(&mut self.checked, true) {
+            return;
+        }
+        if let Some(v) = std::fs::read_to_string(Self::note()).ok().and_then(|t| t.trim().parse::<f32>().ok()) {
+            self.before = Some(v.clamp(0.0, 1.0));
+            self.restore(sessions);
+        }
+    }
 }
 
 /// Si la app se cerró de golpe con el ecualizador puesto, Windows recuerda el volumen bajado.
@@ -265,7 +455,7 @@ impl Engine {
     }
 
     /// Pasa a la salida lo que haya llegado. `false` si solo llega silencio aunque suene.
-    fn step(&mut self, gains: Gains, playing: f32) -> windows::core::Result<bool> {
+    fn step(&mut self, gains: Gains, level: f32, playing: f32) -> windows::core::Result<bool> {
         self.capture.wait(20);
         self.buf.clear();
         self.capture.read(&mut self.buf)?;
@@ -283,7 +473,7 @@ impl Engine {
         }
         self.keep_ducked();
         let quiet = Instant::now() < self.quiet_until;
-        self.eq.process(&mut self.buf, gains, if quiet { 0.0 } else { 1.0 / DUCK });
+        self.eq.process(&mut self.buf, gains, if quiet { 0.0 } else { level / DUCK });
 
         let Some(output) = &self.output else { return Ok(true) };
         let pending = output.pending()?;
@@ -321,8 +511,8 @@ struct Bell {
 const Q: f64 = std::f64::consts::SQRT_2;
 
 impl Bell {
-    fn tune(&mut self, hz: f32, db: f32) {
-        let w = std::f64::consts::TAU * hz as f64 / RATE as f64;
+    fn tune(&mut self, hz: f32, db: f32, rate: f64) {
+        let w = std::f64::consts::TAU * hz as f64 / rate;
         let (alpha, amp) = (w.sin() / (2.0 * Q), 10f64.powf(db as f64 / 40.0));
         let a0 = 1.0 + alpha / amp;
         self.b = [1.0 + alpha * amp, -2.0 * w.cos(), 1.0 - alpha * amp].map(|x| x / a0);
@@ -338,8 +528,8 @@ impl Bell {
     }
 
     /// Cuánto sube o baja (en dB) una frecuencia.
-    fn db_at(&self, hz: f64) -> f64 {
-        let (s1, c1) = (std::f64::consts::TAU * hz / RATE as f64).sin_cos();
+    fn db_at(&self, hz: f64, rate: f64) -> f64 {
+        let (s1, c1) = (std::f64::consts::TAU * hz / rate).sin_cos();
         let (s2, c2) = (2.0 * s1 * c1, c1 * c1 - s1 * s1);
         let size = |k0: f64, k1: f64, k2: f64| (k0 + k1 * c1 + k2 * c2).powi(2) + (k1 * s1 + k2 * s2).powi(2);
         10.0 * (size(self.b[0], self.b[1], self.b[2]) / size(1.0, self.a[0], self.a[1])).log10()
@@ -347,6 +537,7 @@ impl Bell {
 }
 
 struct Equalizer {
+    rate: f64,
     gains: Gains,
     bells: [Bell; 10],
     /// Bajada general para que lo que sube no distorsione.
@@ -356,21 +547,21 @@ struct Equalizer {
 
 impl Equalizer {
     fn new(gains: Gains) -> Self {
-        let mut e = Self { gains, bells: Default::default(), room: 1.0, level: 0.0 };
+        let mut e = Self { rate: RATE as f64, gains, bells: Default::default(), room: 1.0, level: 0.0 };
         e.tune();
         e
     }
 
     fn tune(&mut self) {
         for ((b, hz), db) in self.bells.iter_mut().zip(BANDS).zip(self.gains) {
-            b.tune(hz, db);
+            b.tune(hz, db, self.rate);
         }
         self.room = 10f64.powf(-self.highest() / 20.0);
     }
 
     /// Lo máximo que sube cualquier frecuencia, en dB (0 si ninguna).
     fn highest(&self) -> f64 {
-        (0..120).map(|i| 20.0 * 1000f64.powf(i as f64 / 119.0)).map(|hz| self.bells.iter().map(|b| b.db_at(hz)).sum::<f64>()).fold(0.0, f64::max)
+        (0..120).map(|i| 20.0 * 1000f64.powf(i as f64 / 119.0)).map(|hz| self.bells.iter().map(|b| b.db_at(hz, self.rate)).sum::<f64>()).fold(0.0, f64::max)
     }
 
     /// `level` es el volumen final. Los cambios van poco a poco, para que no se oigan saltos.
@@ -386,10 +577,12 @@ impl Equalizer {
             if level == 0.0 {
                 self.level = 0.0;
             }
+            let flat = self.gains == [0.0; 10];
             for f in part {
                 self.level += (level as f64 * self.room - self.level) * 0.002;
                 for (ch, x) in f.iter_mut().enumerate() {
-                    let y = self.bells.iter_mut().fold(*x as f64, |y, b| b.run(ch, y));
+                    // Plano no cambia nada: se ahorra el cálculo.
+                    let y = if flat { *x as f64 } else { self.bells.iter_mut().fold(*x as f64, |y, b| b.run(ch, y)) };
                     *x = (y * self.level).clamp(-1.0, 1.0) as f32;
                 }
             }

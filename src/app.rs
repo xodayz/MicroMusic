@@ -4,12 +4,15 @@
 //! - El hilo principal dibuja la interfaz con egui (solo repinta cuando algo cambia).
 //! - Cada petición a la Web API se ejecuta en un hilo corto (`spawn`) que manda `Msg` por
 //!   un canal; la interfaz los procesa al principio de cada frame.
-//! - Soloist tiene su propio hilo WebSocket que envía `SoloistEvent` por otro canal.
+//! - Soloist tiene su propio hilo WebSocket que envía `SoloistEvent` por otro canal. Con
+//!   YouTube Music ocupa su lugar `youtube::engine`, que habla igual.
 
-use crate::api::{self, AlbumRef, Api, Artist, Device, Playlist, SearchResults, Show, Track, User};
+use crate::api::{self, AlbumRef, Api, Artist, Device, Match, Playlist, SearchResults, Show, Track, User};
 use crate::auth;
-use crate::config::{move_to_folder, Config, Folder, Tokens};
+use crate::config::{move_to_folder, Config, Folder, Service, Tokens};
 use crate::dj::{self, Block};
+use crate::fusion::{owner, pair};
+use crate::jam::{Have, Jam, Mine, News, Song, Step, MAX_LIST};
 use crate::media::{Media, MediaKey};
 use crate::taskbar::Taskbar;
 use crate::picture::{self, Picture};
@@ -19,6 +22,8 @@ use crate::soloist::{self, Entity, Soloist, SoloistCommand, SoloistEvent};
 use crate::setup::Setup;
 use crate::stats::{self, Span, Stats};
 use crate::updater;
+use crate::youtube::{self, catalog::Catalog, engine::Engine};
+use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -47,7 +52,7 @@ pub enum View {
 }
 
 impl View {
-    /// Pantalla que corresponde a una URI de Spotify ("spotify:album:…").
+    /// Pantalla que corresponde a una URI ("spotify:album:…", "youtube:album:…").
     pub fn from_uri(uri: &str) -> Option<Self> {
         let mut p = uri.split(':').skip(1);
         let (kind, id) = (p.next()?, p.next()?.to_owned());
@@ -98,7 +103,7 @@ pub enum Content {
     None,
     Tracks(TrackList),
     Artist { artist: Artist, popular: Vec<Track>, albums: Vec<AlbumRef> },
-    Home { recent: Vec<Track>, top_tracks: Vec<Track>, top_artists: Vec<Artist> },
+    Home { recent: Vec<Track>, top_tracks: Vec<Track>, top_artists: Vec<Artist>, mixes: Vec<Playlist> },
     Profile { top_tracks: Vec<Track>, top_artists: Vec<Artist> },
     Failed(String),
 }
@@ -175,6 +180,8 @@ pub struct PlaylistForm {
     pub name: String,
     pub description: String,
     pub public: bool,
+    /// Dónde se crea, si hay dos servicios.
+    pub on: Service,
     /// Canciones que se añaden al crearla.
     pub add: Vec<String>,
     /// Portada que ya tiene.
@@ -225,8 +232,22 @@ pub enum Dialog {
     /// Crear (`at` vacío) o renombrar una carpeta; `add`, la playlist que se mete al crearla.
     Folder { at: Option<usize>, name: String, add: Option<String> },
     ClearStats,
+    /// Una canción que no se encontró con seguridad en el servicio de la playlist.
+    Choose(Doubt),
+    /// Crear un Jam o entrar en uno: apodo y código.
+    /// `invited`: llega de un enlace.
+    Jam { name: String, code: String, invited: bool },
     /// Lo nuevo, después de actualizar.
     News(Vec<&'static crate::news::New>),
+}
+
+/// La canción que se quería añadir y las del otro servicio que se le parecen.
+pub struct Doubt {
+    /// Playlist (id y nombre) a la que va.
+    pub id: String,
+    pub name: String,
+    pub song: String,
+    pub options: Vec<Track>,
 }
 
 /// Actualización de la propia app.
@@ -240,7 +261,8 @@ pub enum Update {
 
 /// Mensajes de los hilos de trabajo hacia la interfaz.
 pub enum Msg {
-    LoggedIn(Arc<Api>, User),
+    /// Con los dos servicios, la segunda cuenta va al final (falta si no respondió).
+    LoggedIn(Arc<Api>, User, Option<User>),
     LoginFailed(String),
     /// Falló la comprobación inicial (sin red, por ejemplo): se reintenta.
     ProfileFailed(String),
@@ -263,6 +285,11 @@ pub enum Msg {
     /// La playlist y, si la imagen falló, por qué.
     PlaylistCreated(Playlist, Option<String>),
     LibraryChanged(String),
+    Doubt(Doubt),
+    /// Canciones para el Jam; `true` = ponerlas ya.
+    JamSongs(Vec<Song>, bool),
+    /// La versión de una canción del Jam en esta cuenta.
+    JamMine(String, Mine),
     /// Cambió la playlist abierta en el servidor.
     ContentChanged(String),
     /// Bloques nuevos del DJ.
@@ -326,6 +353,8 @@ pub struct NowPlaying {
     position_ms: u64,
     anchor: Instant,
     pub playing: bool,
+    /// Debería sonar, pero espera a la red: la barra no avanza.
+    stalled: bool,
     pub shuffle: bool,
     pub repeat: Repeat,
     pub volume: u8,
@@ -350,6 +379,7 @@ impl Default for NowPlaying {
             position_ms: 0,
             anchor: Instant::now(),
             playing: false,
+            stalled: false,
             shuffle: false,
             repeat: Repeat::Off,
             volume: 50,
@@ -362,7 +392,7 @@ impl Default for NowPlaying {
 impl NowPlaying {
     /// Posición interpolada localmente (para que la barra avance sin pedir nada a la red).
     pub fn position(&self) -> u64 {
-        let p = if self.playing {
+        let p = if self.playing && !self.stalled {
             self.position_ms + self.anchor.elapsed().as_millis() as u64
         } else {
             self.position_ms
@@ -425,6 +455,10 @@ pub struct PlayReq {
     pub shuffle: Option<bool>,
     /// Es la mezcla del DJ.
     pub dj: bool,
+    /// La lista entera, si se tiene: para la cola propia. `uris` empieza en la elegida.
+    pub full: Vec<Track>,
+    /// Lo pone el Jam.
+    pub(crate) jam: bool,
 }
 
 // ───────────────────────────── App ─────────────────────────────
@@ -440,12 +474,20 @@ pub struct MicroMusicApp {
     pub(crate) draft: Config,
     pub(crate) api: Option<Arc<Api>>,
     pub(crate) user: Option<User>,
+    /// La cuenta de YouTube Music, con los dos servicios juntos.
+    pub(crate) tube_user: Option<User>,
+    /// Servicios con la sesión guardada (Spotify, YouTube Music).
+    links: [bool; 2],
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     sol_rx: Option<Receiver<SoloistEvent>>,
+    /// Con los dos servicios juntos, lo que cuenta Soloist de sí mismo (`sol_rx` es la cola común).
+    side_rx: Option<Receiver<SoloistEvent>>,
     /// Antes que `soloist`: al cerrar debe devolverle su volumen mientras aún existe.
     pub(crate) audio: Audio,
     pub(crate) soloist: Option<Soloist>,
+    /// El reproductor de YouTube Music, en lugar de Soloist.
+    tube: Option<Engine>,
     pub(crate) sol: SoloistStatus,
     /// Id de Soloist en Spotify Connect, recordado para no preguntarlo en cada canción.
     sol_device: Arc<Mutex<Option<String>>>,
@@ -480,6 +522,9 @@ pub struct MicroMusicApp {
     pub(crate) lib_query: String,
     pub(crate) top_range: &'static str,
     pub(crate) stats: Stats,
+    /// Los de YouTube Music, con los dos servicios juntos.
+    tube_stats: Option<Stats>,
+    last_trouble: Option<Instant>,
     pub(crate) stats_span: Span,
 
     pub(crate) filter: String,
@@ -498,6 +543,8 @@ pub struct MicroMusicApp {
     pub(crate) focus_search: bool,
 
     pub(crate) login_pending: bool,
+    /// En cuál se está entrando.
+    pub(crate) login_of: Service,
     pub(crate) session_expired: bool,
     last_profile: Instant,
     profile_pending: bool,
@@ -526,6 +573,7 @@ pub struct MicroMusicApp {
     pub(crate) dialog: Option<Dialog>,
     pub(crate) picking: bool,
     pub(crate) dj: Dj,
+    pub(crate) jam: Option<Jam>,
 
     last_poll: Instant,
     poll_pending: bool,
@@ -557,18 +605,23 @@ impl MicroMusicApp {
         }
         crate::views::apply_theme(&cc.egui_ctx, &config.palette);
         let (tx, rx) = channel();
+        let (stats, tube_stats) = load_stats(&config);
         let mut app = Self {
             ctx: cc.egui_ctx.clone(),
-            setup: (!config.setup_done).then(|| Setup::at(config.setup_step)),
+            setup: (!config.setup_done).then(|| if config.setup_step == 0 { Setup::first() } else { Setup::at(config.setup_step) }),
             draft: config.clone(),
             config,
             api: None,
             user: None,
+            tube_user: None,
+            links: [false; 2],
             tx,
             rx,
             sol_rx: None,
+            side_rx: None,
             audio: Audio::new(),
             soloist: None,
+            tube: None,
             sol: SoloistStatus::default(),
             sol_device: Arc::default(),
             updating: false,
@@ -598,7 +651,9 @@ impl MicroMusicApp {
             lib_filter: LibFilter::All,
             lib_query: String::new(),
             top_range: "short_term",
-            stats: Stats::load(),
+            stats,
+            tube_stats,
+            last_trouble: None,
             stats_span: Span::Week,
             filter: String::new(),
             sort: Sort::Default,
@@ -614,6 +669,7 @@ impl MicroMusicApp {
             search_typed: None,
             focus_search: false,
             login_pending: false,
+            login_of: Service::Spotify,
             session_expired: false,
             last_profile: Instant::now(),
             profile_pending: false,
@@ -638,6 +694,7 @@ impl MicroMusicApp {
             dialog: None,
             picking: false,
             dj: Dj::default(),
+            jam: None,
             last_poll: ago(60),
             poll_pending: false,
             toast: None,
@@ -654,26 +711,247 @@ impl MicroMusicApp {
             app.audio.attach(pid);
         }
         crate::release::clean();
-        // Sesión guardada de una ejecución anterior.
-        if let (Some(tokens), false) = (Tokens::load(), app.config.client_id.is_empty()) {
-            app.api = Some(Arc::new(Api::new(app.config.client_id.clone(), tokens)));
-            app.load_profile();
-        }
-        // Si soloist.exe se movió, lo buscamos en vez de pedir la ruta.
-        if let Some(path) = updater::locate(&app.config.soloist_path) {
-            if path != app.config.soloist_path.trim() {
-                app.config.soloist_path = path;
-                app.config.save();
-                app.draft = app.config.clone();
-            }
-        }
-        if app.config.autostart_soloist {
-            app.start_soloist();
-        }
-        if app.setup.is_some() {
+        app.open_session();
+        if app.config.setup_step > 0 && !app.youtube() {
             crate::setup::ensure_player(&mut app);
         }
         app
+    }
+
+    /// Sesión guardada de una ejecución anterior, y el reproductor de su servicio.
+    fn open_session(&mut self) {
+        let catalog = youtube::session::Session::load().map(|s| Arc::new(Catalog::new(s)));
+        let spotify = Tokens::load().filter(|_| !self.config.client_id.is_empty()).map(|t| Api::new(self.config.client_id.clone(), t));
+        self.links = [spotify.is_some(), catalog.is_some()];
+        if self.config.fused && self.links != [true; 2] {
+            // Falta una de las dos cuentas: se sigue con la otra.
+            self.config.split(if catalog.is_some() { Service::Youtube } else { Service::Spotify });
+            self.config.save();
+            (self.stats, self.tube_stats) = load_stats(&self.config);
+        }
+        self.api = match (spotify, catalog) {
+            (Some(s), Some(c)) if self.config.fused => Some(Api::both(&s, c, self.config.preferred)),
+            (_, Some(c)) if self.youtube() => Some(Api::youtube(c)),
+            (Some(s), _) if !self.youtube() => Some(s),
+            _ => None,
+        }
+        .map(Arc::new);
+        if self.api.is_some() {
+            self.start_tube();
+            self.load_profile();
+        }
+        if self.youtube() {
+            return;
+        }
+        // Si soloist.exe se movió, lo buscamos en vez de pedir la ruta.
+        if let Some(path) = updater::locate(&self.config.soloist_path) {
+            if path != self.config.soloist_path.trim() {
+                self.config.soloist_path = path;
+                self.config.save();
+                self.draft = self.config.clone();
+            }
+        }
+        if self.config.autostart_soloist {
+            self.start_soloist();
+        }
+    }
+
+    // ── Servicio ──
+
+    /// ¿Hay solo YouTube Music? Con los dos juntos, no: está todo lo de Spotify.
+    pub(crate) fn youtube(&self) -> bool {
+        self.config.service == Service::Youtube && !self.config.fused
+    }
+
+    pub(crate) fn linked(&self, s: Service) -> bool {
+        self.links[s as usize]
+    }
+
+    /// Junta los dos servicios, o los separa.
+    pub(crate) fn set_fused(&mut self, on: bool) {
+        if on != self.config.fused && (!on || self.links == [true; 2]) {
+            self.change(|c| if on { c.fuse() } else { c.split(c.service) });
+        }
+    }
+
+    pub(crate) fn set_preferred(&mut self, to: Service) {
+        self.config.preferred = to;
+        self.config.save();
+        self.api = self.api.take().map(|a| Arc::new(a.preferring(to)));
+        self.home_cache = None;
+    }
+
+    /// Entra en el otro servicio sin dejar el que se usa.
+    pub(crate) fn link(&mut self, of: Service) {
+        if of == Service::Spotify && self.config.client_id.trim().is_empty() {
+            // Spotify pide sus códigos: para eso está la guía.
+            self.set_service(of);
+            self.setup = Some(Setup::at(1));
+            return;
+        }
+        self.login_to(of);
+    }
+
+    /// Cierra la sesión de uno de los dos y sigue con el otro.
+    pub(crate) fn unlink(&mut self, of: Service) {
+        if !self.config.fused && of == self.config.service {
+            return self.logout();
+        }
+        match (&mut self.tube_stats, of) {
+            (Some(s), Service::Youtube) => s.clear(),
+            (Some(_), Service::Spotify) => self.stats.clear(),
+            _ => Stats::load(of).clear(),
+        }
+        *self.permit(of) = false;
+        self.drop_service(of);
+        self.notify(format!("Sesión de {} cerrada", of.name()), false);
+    }
+
+    fn drop_service(&mut self, of: Service) {
+        forget_session(of);
+        if self.config.fused {
+            self.change(|c| c.split(of.other()));
+        } else {
+            self.links[of as usize] = false;
+            self.config.save();
+        }
+    }
+
+    /// Pasa al otro servicio. Cada uno conserva su sesión y sus carpetas.
+    pub(crate) fn set_service(&mut self, to: Service) {
+        if self.config.service != to && !self.config.fused {
+            self.change(|c| {
+                c.service = to;
+                std::mem::swap(&mut c.folders, &mut c.parked_folders);
+            });
+        }
+    }
+
+    /// Cierra todo, cambia de servicio y vuelve a abrir.
+    fn change(&mut self, to: impl FnOnce(&mut Config)) {
+        self.leave_jam();
+        self.cancel_login();
+        self.login_pending = false;
+        self.stop_soloist();
+        self.close_session();
+        self.sol = SoloistStatus::default();
+        self.session_expired = false;
+        self.now = NowPlaying { volume: self.config.youtube_volume, ..Default::default() };
+        self.queue.clear();
+        self.previous.clear();
+        self.devices = None;
+        self.sleep = None;
+        self.show_now = false;
+        self.history.clear();
+        self.forward.clear();
+        self.lib_filter = LibFilter::All;
+        self.search_tab = SearchTab::All;
+        self.search_query.clear();
+        self.finish_stats();
+        self.tab = Default::default();
+        to(&mut self.config);
+        self.config.save();
+        (self.stats, self.tube_stats) = load_stats(&self.config);
+        self.draft = self.config.clone();
+        self.open_session();
+        self.load_view();
+    }
+
+    pub(crate) fn cancel_login(&mut self) {
+        if !std::mem::take(&mut self.login_pending) {
+            return;
+        }
+        if self.login_of == Service::Youtube {
+            // Lo confirma el mensaje que llega cuando la ventana se ha cerrado del todo.
+            self.login_pending = true;
+            youtube::login::cancel();
+        } else {
+            auth::cancel_login();
+        }
+    }
+
+    /// ¿Se cuentan los minutos? Cada servicio tiene su permiso.
+    pub(crate) fn counting(&self) -> bool {
+        let c = &self.config;
+        if c.fused { c.stats || c.youtube_stats } else if self.youtube() { c.youtube_stats } else { c.stats }
+    }
+
+    pub(crate) fn set_counting(&mut self, on: bool) {
+        if self.config.fused {
+            *self.permit(Service::Spotify) = on;
+            *self.permit(Service::Youtube) = on;
+        } else {
+            *self.permit(self.config.service) = on;
+        }
+        self.config.save();
+    }
+
+    fn permit(&mut self, of: Service) -> &mut bool {
+        match of {
+            Service::Spotify => &mut self.config.stats,
+            Service::Youtube => &mut self.config.youtube_stats,
+        }
+    }
+
+    /// Lo escuchado, sumando los dos servicios si están juntos.
+    pub(crate) fn listened(&self) -> Stats {
+        self.stats.sum(self.tube_stats.as_ref())
+    }
+
+    fn count(&mut self) {
+        let (now, clock, playing) = (Instant::now(), stats::local_now(), self.now.playing);
+        let of = owner(&self.now.uri);
+        match &mut self.tube_stats {
+            Some(tube) => {
+                self.stats.tick(playing && of == Service::Spotify && self.config.stats, now, clock);
+                tube.tick(playing && of == Service::Youtube && self.config.youtube_stats, now, clock);
+            }
+            None => self.stats.tick(playing, now, clock),
+        }
+    }
+
+    fn finish_stats(&mut self) {
+        self.stats.finish();
+        if let Some(s) = &mut self.tube_stats {
+            s.finish();
+        }
+    }
+
+    fn start_tube(&mut self) {
+        self.tube = None;
+        let Some(api) = self.api.clone() else { return };
+        let Some(catalog) = api.catalog().cloned() else { return };
+        let (tx, rx) = channel();
+        let ctx = self.ctx.clone();
+        self.sol_rx = Some(rx);
+        self.sol = SoloistStatus::default();
+        self.tube = Some(Engine::start(&api, catalog, self.audio.direct(), self.config.youtube_volume, self.config.youtube_even, tx, move || ctx.request_repaint()));
+        self.apply_cross();
+        self.apply_eq();
+    }
+
+    /// En un Jam cada canción tiene que durar lo mismo para todos: ahí no se mezclan.
+    pub(crate) fn apply_cross(&self) {
+        if let Some(t) = &self.tube {
+            t.set_cross(if self.jam.is_some() { 0 } else { self.config.crossfade });
+        }
+    }
+
+    pub(crate) fn set_even(&mut self, on: bool) {
+        self.config.youtube_even = on;
+        self.config.save();
+        if let Some(t) = &self.tube {
+            t.set_even(on);
+        }
+    }
+
+    /// Manda una orden al reproductor de este PC, sea cual sea.
+    fn order(&self, c: SoloistCommand) {
+        match (&self.tube, &self.soloist) {
+            (Some(t), _) => t.send(c),
+            (_, Some(s)) => s.send(c),
+            _ => {}
+        }
     }
 
     // ── Utilidades ──
@@ -729,13 +1007,14 @@ impl MicroMusicApp {
         self.seq.load(Ordering::Relaxed) == seq
     }
 
-    /// ¿Mandamos los controles a Soloist (rápido, local) o a la Web API (mando a distancia)?
+    /// ¿Mandamos los controles al reproductor de este PC (rápido, local) o a la Web API (mando a distancia)?
     pub(crate) fn soloist_in_control(&self) -> bool {
         self.soloist_ready() && self.sol.is_active
     }
 
     fn soloist_ready(&self) -> bool {
-        self.soloist.is_some() && self.sol.connected && self.sol.logged_in
+        // La cola común siempre está; de Soloist ya se ocupa ella.
+        (self.config.fused && self.tube.is_some()) || (self.soloist.is_some() || self.tube.is_some()) && self.sol.connected && self.sol.logged_in
     }
 
     /// ¿Hay otro dispositivo (móvil, otro PC…) con la sesión de Spotify ahora mismo?
@@ -752,25 +1031,55 @@ impl MicroMusicApp {
         self.user.as_ref().map(|u| u.id.as_str()).unwrap_or("")
     }
 
+    /// Tus cuentas: una, o dos con los servicios juntos.
+    fn my_ids(&self) -> Vec<String> {
+        self.user.iter().chain(&self.tube_user).map(|u| u.id.clone()).filter(|id| !id.is_empty()).collect()
+    }
+
     // ── Sesión ──
 
     fn load_profile(&mut self) {
         let Some(api) = self.api.clone() else { return };
         self.last_profile = Instant::now();
         self.profile_pending = true;
-        self.spawn(move |a| match a.patient(|| true).me() {
-            Ok(user) => Msg::LoggedIn(api, user),
-            Err(e) => Msg::ProfileFailed(e.to_string()),
+        // Con dos, una sola también vale: la otra ya llegará.
+        let fused = api.is_fused();
+        self.spawn(move |a| {
+            if !fused {
+                return match a.patient(|| true).me() {
+                    Ok(user) => Msg::LoggedIn(api, user, None),
+                    Err(e) => Msg::ProfileFailed(e.to_string()),
+                };
+            }
+            let (s, y) = (a.half(Service::Spotify), a.half(Service::Youtube));
+            let (s, y) = std::thread::scope(|t| {
+                let y = t.spawn(|| y.me());
+                (s.me(), y.join().unwrap_or_else(|_| Err(anyhow::anyhow!("hilo interrumpido"))))
+            });
+            match (s, y) {
+                (Err(e), _) | (_, Err(e)) if is_expired(&e.to_string()) => Msg::ProfileFailed(e.to_string()),
+                (Ok(s), y) => Msg::LoggedIn(api, s, y.ok()),
+                (Err(_), Ok(y)) => Msg::LoggedIn(api, y, None),
+                (Err(e), Err(_)) => Msg::ProfileFailed(e.to_string()),
+            }
         });
     }
 
     pub(crate) fn login(&mut self) {
+        self.login_to(if self.config.fused { Service::Spotify } else { self.config.service });
+    }
+
+    fn login_to(&mut self, of: Service) {
+        if self.login_pending {
+            return;
+        }
+        self.login_of = of;
+        if of == Service::Youtube {
+            return self.login_google();
+        }
         if self.config.client_id.trim().is_empty() {
             self.notify("Primero escribe tu Client ID en Ajustes", true);
             self.navigate(View::Settings);
-            return;
-        }
-        if self.login_pending {
             return;
         }
         self.login_pending = true;
@@ -782,7 +1091,7 @@ impl MicroMusicApp {
                 Ok(tokens) => {
                     let api = Arc::new(Api::new(client_id, tokens));
                     match api.me() {
-                        Ok(user) => Msg::LoggedIn(api, user),
+                        Ok(user) => Msg::LoggedIn(api, user, None),
                         Err(e) => Msg::LoginFailed(e.to_string()),
                     }
                 }
@@ -793,8 +1102,36 @@ impl MicroMusicApp {
         });
     }
 
+    /// Abre la ventana de Google y espera a que se entre en ella.
+    fn login_google(&mut self) {
+        if std::mem::replace(&mut self.login_pending, true) {
+            return;
+        }
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let enter = || {
+                let Some(s) = youtube::login::ask()? else { return Ok(None) };
+                let api = Arc::new(Api::youtube(Arc::new(Catalog::new(s.clone()))));
+                let user = api.me()?;
+                s.save()?;
+                anyhow::Ok(Some((api, user)))
+            };
+            let _ = tx.send(match enter() {
+                Ok(Some((api, user))) => Msg::LoggedIn(api, user, None),
+                Ok(None) => Msg::LoginFailed(auth::CANCELLED.into()),
+                Err(e) => Msg::LoginFailed(e.to_string()),
+            });
+            ctx.request_repaint();
+        });
+    }
+
     pub(crate) fn logout(&mut self) {
-        Tokens::delete();
+        if self.config.fused {
+            // La guía cambió el Client ID: se empieza de cero con Spotify.
+            self.change(|c| c.split(Service::Spotify));
+        }
+        forget_session(self.config.service);
+        self.links[self.config.service as usize] = false;
         self.clear_stats();
         self.close_session();
         self.notify("Sesión cerrada", false);
@@ -803,9 +1140,11 @@ impl MicroMusicApp {
     /// Borra lo apuntado y deja de contar.
     pub(crate) fn clear_stats(&mut self) {
         self.stats.clear();
-        if self.config.stats {
-            self.config.stats = false;
-            self.config.save();
+        if let Some(s) = &mut self.tube_stats {
+            s.clear();
+        }
+        if self.counting() {
+            self.set_counting(false);
         }
     }
 
@@ -854,8 +1193,10 @@ impl MicroMusicApp {
 
     fn close_session(&mut self) {
         self.next_seq();
+        self.tube = None;
         self.api = None;
         self.user = None;
+        self.tube_user = None;
         self.library.clear();
         self.library_loaded = false;
         self.library_error = None;
@@ -873,9 +1214,14 @@ impl MicroMusicApp {
     /// Trata un error de cualquier petición. La sesión caducada no se muestra como error:
     /// deja la app en "vuelve a entrar", que es un solo clic.
     fn handle_error(&mut self, e: String) {
-        if e.starts_with(auth::EXPIRED) {
-            if self.api.is_some() {
-                Tokens::delete();
+        if is_expired(&e) {
+            let of = if e.starts_with(youtube::session::EXPIRED) { Service::Youtube } else { Service::Spotify };
+            if self.config.fused && self.api.is_some() {
+                self.drop_service(of);
+                self.notify(format!("{} cerró tu sesión. Sigues con {}; vuelve a conectarlo en Ajustes.", of.name(), of.other().name()), true);
+            } else if self.api.is_some() && of == self.config.service {
+                forget_session(of);
+                self.links[of as usize] = false;
                 self.close_session();
                 self.session_expired = true;
             }
@@ -910,21 +1256,21 @@ impl MicroMusicApp {
     }
 
     fn set_library(&mut self, l: Library) {
-        let me = self.user_id().to_owned();
+        let me = self.my_ids();
         let mut items = Vec::new();
         for p in l.playlists {
             // De las tuyas interesa cuánto hay; de las demás, de quién son.
             let detail = match p.total() {
-                Some(1) if p.owner.id == me => "1 canción".to_owned(),
-                Some(n) if p.owner.id == me => format!("{n} canciones"),
+                Some(1) if me.contains(&p.owner.id) => "1 canción".to_owned(),
+                Some(n) if me.contains(&p.owner.id) => format!("{n} canciones"),
                 _ => p.owner.display_name.clone().unwrap_or(p.owner.id.clone()),
             };
             items.push(LibItem {
                 filter: LibFilter::Playlists,
                 subtitle: format!("Playlist · {detail}"),
                 image: api::pick_image(&p.images, 64),
-                editable_id: (p.owner.id == me || p.collaborative).then(|| p.id.clone()),
-                own: (p.owner.id == me).then(|| p.public.unwrap_or(false)),
+                editable_id: (me.contains(&p.owner.id) || p.collaborative).then(|| p.id.clone()),
+                own: me.contains(&p.owner.id).then(|| p.public.unwrap_or(false)),
                 title: p.name,
                 uri: p.uri,
             });
@@ -974,9 +1320,7 @@ impl MicroMusicApp {
     // ── Soloist ──
 
     pub(crate) fn start_soloist(&mut self) {
-        self.audio.detach();
-        self.soloist = None;
-        self.sol = SoloistStatus::default();
+        self.drop_soloist("");
         if self.config.soloist_api_key.trim().is_empty() {
             self.sol.message = "Falta la API key de Soloist".into();
             return;
@@ -989,17 +1333,30 @@ impl MicroMusicApp {
         // Canal nuevo en cada arranque: así un "me he cerrado" del Soloist anterior no
         // afecta al que acaba de empezar.
         let (tx, rx) = channel();
-        self.sol_rx = Some(rx);
         match Soloist::start(
             self.config.soloist_path.trim(),
             self.config.soloist_api_key.trim(),
             &self.config.device_name,
             &self.config.normalization,
-            self.config.exclusive,
+            // Si se quedara con la salida, YouTube Music no podría sonar.
+            self.config.exclusive && !self.config.fused,
             tx,
             move || ctx.request_repaint(),
         ) {
             Ok(s) => {
+                match &self.tube {
+                    // Lo maneja la cola común; aquí solo interesa si está listo.
+                    Some(t) if self.config.fused => {
+                        let (side, side_rx) = channel();
+                        self.side_rx = Some(side_rx);
+                        let ctx = self.ctx.clone();
+                        t.link(s.sender(), rx, move |e| {
+                            let _ = side.send(e);
+                            ctx.request_repaint();
+                        });
+                    }
+                    _ => self.sol_rx = Some(rx),
+                }
                 self.audio.attach(s.pid());
                 self.soloist = Some(s);
                 self.sol.message = "Arrancando…".into();
@@ -1013,9 +1370,40 @@ impl MicroMusicApp {
     }
 
     pub(crate) fn stop_soloist(&mut self) {
+        self.drop_soloist("Detenido");
+    }
+
+    fn drop_soloist(&mut self, message: &str) {
         self.audio.detach();
+        self.side_rx = None;
+        if let Some(t) = self.tube.as_ref().filter(|_| self.config.fused) {
+            t.unlink();
+        }
         self.soloist = None;
-        self.sol = SoloistStatus { message: "Detenido".into(), ..Default::default() };
+        self.reset_sol(message.into());
+    }
+
+    fn reset_sol(&mut self, message: String) {
+        // La cola común puede seguir sonando sin él.
+        let is_active = self.sol.is_active && self.config.fused && self.tube.is_some();
+        self.sol = SoloistStatus { message, is_active, ..Default::default() };
+    }
+
+    /// Lo que cuenta Soloist de sí mismo cuando la cola la lleva otro.
+    fn hear_side(&mut self, e: SoloistEvent) {
+        match e {
+            SoloistEvent::Connected => {
+                self.sol.connected = true;
+                self.sol.message.clear();
+                self.sol.days_left = soloist::days_left();
+            }
+            SoloistEvent::Stopped(reason) => {
+                (self.sol.connected, self.sol.logged_in) = (false, false);
+                self.sol.message = reason;
+            }
+            SoloistEvent::Auth { logged_in, .. } => self.sol.logged_in = logged_in,
+            _ => {}
+        }
     }
 
     /// Pasa al motor de sonido lo elegido en Ajustes.
@@ -1080,6 +1468,8 @@ impl MicroMusicApp {
 
     fn handle_soloist(&mut self, e: SoloistEvent) {
         match e {
+            // Es la cola común: del estado de Soloist se ocupa `hear_side`.
+            SoloistEvent::Connected | SoloistEvent::Stopped(_) if self.config.fused => {}
             SoloistEvent::Connected => {
                 self.sol.connected = true;
                 self.sol.message.clear();
@@ -1092,14 +1482,14 @@ impl MicroMusicApp {
                 self.sol.message = reason;
             }
             SoloistEvent::Auth { logged_in, is_active } => {
-                self.sol.logged_in = logged_in;
+                if !self.config.fused {
+                    self.sol.logged_in = logged_in;
+                }
                 self.sol.is_active = is_active;
                 if is_active {
                     self.now.device = self.config.device_name.clone();
-                    if let Some(s) = &self.soloist {
-                        s.send(SoloistCommand::GetState);
-                        s.send(SoloistCommand::GetQueue);
-                    }
+                    self.order(SoloistCommand::GetState);
+                    self.order(SoloistCommand::GetQueue);
                 } else {
                     // Otro dispositivo tomó el control: preguntamos cuál enseguida.
                     self.last_poll = ago(60);
@@ -1111,9 +1501,8 @@ impl MicroMusicApp {
                 }
                 if self.sleep == Some(Sleep::EndOfTrack) && !self.now.uri.is_empty() && t.uri != self.now.uri {
                     self.sleep = None;
-                    if let Some(s) = &self.soloist {
-                        s.send(SoloistCommand::Pause);
-                    }
+                    self.leave_jam();
+                    self.order(SoloistCommand::Pause);
                 }
                 crate::views::need_fonts(&self.ctx, &t.name);
                 crate::views::need_fonts(&self.ctx, &t.artists);
@@ -1136,6 +1525,7 @@ impl MicroMusicApp {
             SoloistEvent::Status(s) => {
                 let playing = s == "playing" || s == "buffering";
                 self.now.set_playing(playing);
+                self.now.stalled = s == "buffering";
             }
             SoloistEvent::Position { position_ms, advancing } => {
                 self.now.set_position(position_ms);
@@ -1216,6 +1606,8 @@ impl MicroMusicApp {
     // ── Navegación y carga de datos ──
 
     pub(crate) fn navigate(&mut self, view: View) {
+        // «Canciones que te gustan» de YouTube Music, cuando es el único, es la de siempre.
+        let view = if self.youtube() && view == View::Playlist("LM".into()) { View::Liked } else { view };
         self.show_now = false;
         if self.view != view {
             self.history.push(self.view.clone());
@@ -1295,24 +1687,27 @@ impl MicroMusicApp {
                 self.spawn_view(seq, move |api| {
                     // Las tres listas a la vez. Sin el permiso nuevo, "lo más escuchado" falla:
                     // mostramos el resto.
-                    let (recent, top_tracks, top_artists) = std::thread::scope(|s| {
-                        let t = s.spawn(|| api.top_tracks("short_term").unwrap_or_default());
+                    let (recent, top_tracks, top_artists, mixes) = std::thread::scope(|s| {
+                        // En YouTube Music sería otra vez lo escuchado hace poco.
+                        let t = s.spawn(|| if api.only_youtube() { Vec::new() } else { api.top_tracks("short_term").unwrap_or_default() });
                         let a = s.spawn(|| api.top_artists("short_term").unwrap_or_default());
-                        (api.recently_played(), t.join().unwrap_or_default(), a.join().unwrap_or_default())
+                        let m = s.spawn(|| api.suggestions());
+                        (api.recently_played(), t.join().unwrap_or_default(), a.join().unwrap_or_default(), m.join().unwrap_or_default())
                     });
                     match recent {
-                        Ok(recent) => Msg::Content(seq, Content::Home { recent, top_tracks, top_artists }),
+                        Ok(recent) => Msg::Content(seq, Content::Home { recent, top_tracks, top_artists, mixes }),
                         Err(e) => Msg::LoadFailed(seq, e.to_string()),
                     }
                 })
             }
             View::Top => {
                 let range = self.top_range;
+                let title = if self.youtube() { "Historial" } else { "Lo que más escuchas" };
                 self.spawn_view(seq, move |api| match api.top_tracks(range) {
                     Ok(tracks) => Msg::Content(
                         seq,
                         Content::Tracks(TrackList {
-                            title: "Lo que más escuchas".into(),
+                            title: title.into(),
                             tracks,
                             show_album: true,
                             ..Default::default()
@@ -1324,7 +1719,7 @@ impl MicroMusicApp {
             View::Liked => {
                 let list = TrackList {
                     title: "Canciones que te gustan".into(),
-                    context_uri: Some(format!("spotify:user:{}:collection", self.user_id())),
+                    context_uri: Some(if self.youtube() { youtube::catalog::LIKED.into() } else { format!("spotify:user:{}:collection", self.user_id()) }),
                     show_album: true,
                     ..Default::default()
                 };
@@ -1347,8 +1742,18 @@ impl MicroMusicApp {
                 ),
                 Err(e) => Msg::LoadFailed(seq, e.to_string()),
             }),
+            View::Playlist(id) if id == "LM" => {
+                let list = TrackList {
+                    title: "Canciones que te gustan".into(),
+                    subtitle: Service::Youtube.name().into(),
+                    context_uri: Some(youtube::catalog::LIKED.into()),
+                    show_album: true,
+                    ..Default::default()
+                };
+                self.stream_list(seq, list, |api, f| api.half(Service::Youtube).liked_tracks(f));
+            }
             View::Playlist(id) => {
-                let me = self.user_id().to_owned();
+                let me = self.my_ids();
                 let current = self.seq.clone();
                 self.spawn_view_stream(seq, move |api, send| {
                     let meta = match api.playlist(&id) {
@@ -1356,7 +1761,7 @@ impl MicroMusicApp {
                         Err(e) => return send(Msg::LoadFailed(seq, e.to_string())),
                     };
                     let owner = meta.owner.display_name.clone().unwrap_or(meta.owner.id.clone());
-                    let owned = meta.owner.id == me;
+                    let owned = me.contains(&meta.owner.id);
                     let description = plain_text(meta.description.as_deref().unwrap_or(""));
                     let mut list = TrackList {
                         kind: ListKind::Playlist {
@@ -1560,14 +1965,23 @@ impl MicroMusicApp {
     }
 
     pub(crate) fn search_next_page(&mut self) {
+        // YouTube Music lleva su propia cuenta: con los dos, a Spotify solo le importa lo suyo.
+        let fused = self.config.fused;
+        let ours = |uri: &str| !fused || owner(uri) == Service::Spotify;
+        fn count<T>(p: &Option<api::Paging<Option<T>>>, ours: impl Fn(&T) -> bool) -> usize {
+            p.as_ref().map_or(0, |p| if p.items.is_empty() { 0 } else { p.items.iter().filter(|i| i.as_ref().is_none_or(&ours)).count().max(1) })
+        }
         let n = self.search.as_ref().map_or(0, |r| match self.search_tab {
             SearchTab::All => 0,
-            SearchTab::Tracks => r.tracks.as_ref().map_or(0, |p| p.items.len()),
-            SearchTab::Artists => r.artists.as_ref().map_or(0, |p| p.items.len()),
-            SearchTab::Albums => r.albums.as_ref().map_or(0, |p| p.items.len()),
-            SearchTab::Playlists => r.playlists.as_ref().map_or(0, |p| p.items.len()),
-            SearchTab::Shows => r.shows.as_ref().map_or(0, |p| p.items.len()),
-            SearchTab::Episodes => r.episodes.as_ref().map_or(0, |p| p.items.len()),
+            SearchTab::Tracks => r.tracks.as_ref().map_or(0, |p| {
+                let n = p.items.iter().filter(|t| ours(&t.uri) || t.twin.as_deref().is_some_and(ours)).count();
+                if p.items.is_empty() { 0 } else { n.max(1) }
+            }),
+            SearchTab::Artists => count(&r.artists, |a| ours(&a.uri)),
+            SearchTab::Albums => count(&r.albums, |a| ours(&a.uri)),
+            SearchTab::Playlists => count(&r.playlists, |a| ours(&a.uri)),
+            SearchTab::Shows => count(&r.shows, |a| ours(&a.uri)),
+            SearchTab::Episodes => count(&r.episodes, |a| ours(&a.uri)),
         });
         if n > 0 && !self.loading {
             self.fetch_search(n);
@@ -1622,6 +2036,9 @@ impl MicroMusicApp {
         match (&mut self.search, append) {
             (Some(old), true) => {
                 join(&mut old.tracks, new.tracks);
+                if let Some(t) = old.tracks.as_mut().filter(|_| self.config.fused) {
+                    t.items = pair(std::mem::take(&mut t.items), self.config.preferred);
+                }
                 join(&mut old.artists, new.artists);
                 join(&mut old.albums, new.albums);
                 join(&mut old.playlists, new.playlists);
@@ -1656,12 +2073,27 @@ impl MicroMusicApp {
             self.notify("Inicia sesión para reproducir", true);
             return;
         }
+        if self.jam.is_some() && !req.jam {
+            return self.jam_play(req);
+        }
         self.dj.on = req.dj;
         if let Some(on) = req.shuffle {
             self.now.shuffle = on;
         }
         // Si está sonando en otro dispositivo, seguimos ahí; si no, suena en este PC.
         let stay = self.other_device_active() && self.now.playing;
+        // Lo de YouTube Music solo puede sonar aquí.
+        let elsewhere = stay && self.config.fused && req.context_uri.iter().chain(&req.uris).all(|u| owner(u) == Service::Spotify);
+        if let Some(t) = self.tube.as_ref().filter(|_| !elsewhere) {
+            let PlayReq { context_uri: context, mut uris, mut offset, position_ms, shuffle, full, jam: alone, .. } = req;
+            let whole = !full.is_empty();
+            if whole {
+                // Una lista ordenada a mano empieza por la elegida.
+                offset = offset.or_else(|| uris.first().filter(|_| context.is_none() && shuffle != Some(true)).cloned());
+                uris = full.iter().map(|t| t.uri.clone()).collect();
+            }
+            return t.load(youtube::engine::Request { context, uris, offset, shuffle, position_ms, tracks: full, whole, alone });
+        }
         let device_name = (self.soloist_ready() && !stay).then(|| self.config.device_name.clone());
         // URI que Soloist puede reproducir directamente si la Web API falla.
         let fallback = req
@@ -1718,6 +2150,10 @@ impl MicroMusicApp {
     /// en su orden original; si no, se respeta el orden que el usuario tiene en pantalla.
     pub(crate) fn play_tracks(&mut self, tracks: &[&Track], pos: usize, context: Option<String>) {
         let Some(first) = tracks.get(pos) else { return };
+        if self.jam.is_some() {
+            // Elegir una canción es ponerla a ella, no todas las que van detrás.
+            return self.jam_play(PlayReq { full: vec![(*first).clone()], ..Default::default() });
+        }
         let uris = tracks[pos..].iter().filter(|t| !t.is_local).take(MAX_URIS).map(|t| t.uri.clone()).collect();
         // Los episodios siguen por donde se dejaron.
         let position_ms = first
@@ -1725,7 +2161,9 @@ impl MicroMusicApp {
             .as_ref()
             .filter(|r| first.is_episode() && !r.fully_played)
             .map_or(0, |r| r.resume_position_ms);
-        self.play(PlayReq { offset: context.is_some().then(|| first.uri.clone()), context_uri: context, uris, position_ms, ..Default::default() });
+        // La cola común la lleva la app: mejor si ya sabe todo lo que viene.
+        let full = if self.config.fused && !self.loading { tracks.iter().filter(|t| !t.is_local).map(|t| (*t).clone()).collect() } else { Vec::new() };
+        self.play(PlayReq { offset: context.is_some().then(|| first.uri.clone()), context_uri: context, uris, position_ms, full, ..Default::default() });
     }
 
     // ── DJ ──
@@ -1763,7 +2201,8 @@ impl MicroMusicApp {
         }
         self.dj.sent = from + uris.len();
         self.dj.at = None;
-        self.play(PlayReq { uris, shuffle: Some(false), dj: true, ..Default::default() });
+        let full = if self.config.fused { self.dj.tracks().skip(from).take(MAX_URIS).cloned().collect() } else { Vec::new() };
+        self.play(PlayReq { uris, shuffle: Some(false), dj: true, full, ..Default::default() });
     }
 
     /// "Cambiar de ambiente": salta al bloque siguiente.
@@ -1793,7 +2232,7 @@ impl MicroMusicApp {
                     self.play_dj(first_new);
                 }
             }
-            Err(e) if e.starts_with(auth::EXPIRED) => self.handle_error(e),
+            Err(e) if is_expired(&e) => self.handle_error(e),
             Err(e) => self.dj.error = Some(friendly(&e)),
         }
     }
@@ -1825,15 +2264,14 @@ impl MicroMusicApp {
         if at + 1 >= self.dj.sent && total > self.dj.sent {
             let uris: Vec<String> = self.dj.tracks().skip(self.dj.sent).map(|t| t.uri.clone()).collect();
             self.dj.sent = total;
-            match &self.soloist {
-                Some(s) if self.soloist_in_control() => {
-                    uris.into_iter().for_each(|u| s.send(SoloistCommand::AddToQueue(u)));
-                    s.send(SoloistCommand::GetQueue);
-                }
-                _ => self.spawn(move |api| match uris.iter().try_for_each(|u| api.queue(u)) {
+            if self.soloist_in_control() {
+                uris.into_iter().for_each(|u| self.order(SoloistCommand::AddToQueue(u)));
+                self.order(SoloistCommand::GetQueue);
+            } else {
+                self.spawn(move |api| match uris.iter().try_for_each(|u| api.queue(u)) {
                     Ok(()) => Msg::Info(String::new()),
                     Err(e) => Self::err(e),
-                }),
+                });
             }
         }
     }
@@ -1848,12 +2286,15 @@ impl MicroMusicApp {
     }
 
     pub(crate) fn add_to_queue(&mut self, uri: String) {
+        if self.jam.is_some() {
+            return self.jam_find(move |api| api.songs(&[uri]), false);
+        }
         // Soloist solo acepta canciones en su cola local; los episodios van por la Web API.
-        if self.soloist_in_control() && uri.starts_with("spotify:track:") {
-            if let Some(s) = &self.soloist {
-                s.send(SoloistCommand::AddToQueue(uri));
-                s.send(SoloistCommand::GetQueue);
-            }
+        // La cola común los acepta, y es la única que puede con YouTube Music.
+        let mine = self.config.fused && (self.soloist_in_control() || owner(&uri) == Service::Youtube);
+        if mine || (self.soloist_in_control() && api::is_song(&uri)) {
+            self.order(SoloistCommand::AddToQueue(uri));
+            self.order(SoloistCommand::GetQueue);
             self.notify("Añadida a la cola", false);
         } else {
             self.spawn(move |api| match api.queue(&uri) {
@@ -1863,14 +2304,204 @@ impl MicroMusicApp {
         }
     }
 
+    // ── Jam ──
+
+    pub(crate) fn enter_jam(&mut self, code: &str, name: &str) {
+        self.config.nick = name.trim().to_owned();
+        self.config.save();
+        let ctx = self.ctx.clone();
+        let on = if self.config.fused { vec![Service::Spotify, Service::Youtube] } else { vec![self.config.service] };
+        self.jam = Some(Jam::enter(code, name, &on, move || ctx.request_repaint()));
+        self.apply_cross();
+    }
+
+    /// Abre la invitación de un enlace cuando se puede: con la guía hecha, la cuenta conectada y
+    /// sin otra ventana delante.
+    fn answer_invite(&mut self) {
+        if self.setup.is_some() || self.api.is_none() || !matches!(self.dialog, None | Some(Dialog::Jam { .. })) || self.jam.as_ref().is_some_and(|j| !j.ready()) {
+            return;
+        }
+        let Some(code) = crate::link::take() else { return };
+        if self.mini {
+            crate::views::toggle_mini(self, &self.ctx.clone());
+        }
+        if self.jam.as_ref().is_some_and(|j| j.code == code) {
+            self.show_queue = true;
+            return self.notify("Ya estás en ese Jam", false);
+        }
+        self.dialog = Some(Dialog::Jam { name: self.config.nick.clone(), code, invited: true });
+    }
+
+    pub(crate) fn leave_jam(&mut self) {
+        // Al soltarlo se cierra la conexión. Lo que suena sigue sonando.
+        self.jam = None;
+        self.apply_cross();
+    }
+
+    pub(crate) fn jam_send(&self, what: serde_json::Value) {
+        if let Some(j) = &self.jam {
+            j.send(what);
+        }
+    }
+
+    fn jam_control(&mut self, c: &Ctl) {
+        let Some(j) = &self.jam else { return };
+        let why = match c {
+            Ctl::Shuffle(_) | Ctl::Repeat(_) => "En un Jam no hay aleatorio ni repetición.",
+            _ if !j.is_host() => "Solo quien creó el Jam puede parar o cambiar la música.",
+            _ if !j.live => "Sin conexión con el Jam. Volviendo a entrar…",
+            _ if j.current().is_none() => "Pon una canción para empezar.",
+            _ => "",
+        };
+        if !why.is_empty() {
+            return self.notify(why, false);
+        }
+        j.send(match c {
+            Ctl::TogglePlay => json!({ "t": if j.playing { "pause" } else { "play" } }),
+            Ctl::Next => json!({ "t": "next" }),
+            Ctl::Prev => json!({ "t": "prev" }),
+            Ctl::Seek(ms) => json!({ "t": "seek", "ms": ms }),
+            _ => return,
+        });
+    }
+
+    /// Lo que se manda poner con un Jam abierto va a su cola; quien manda, lo pone ya.
+    fn jam_play(&mut self, req: PlayReq) {
+        let shuffle = req.shuffle == Some(true);
+        self.jam_find(
+            move |api| {
+                let PlayReq { full, uris, context_uri, offset, .. } = req;
+                let mut list = full;
+                if let Some(c) = context_uri.filter(|_| list.is_empty()) {
+                    api.context(&c, &mut |_, t| list.extend(t))?;
+                }
+                if list.is_empty() {
+                    list = api.songs(&uris[..uris.len().min(MAX_LIST)])?;
+                }
+                if let Some(at) = offset.and_then(|o| list.iter().position(|t| t.uri == o)) {
+                    list.drain(..at);
+                }
+                if shuffle {
+                    use rand::seq::SliceRandom;
+                    list.shuffle(&mut rand::thread_rng());
+                }
+                Ok(list)
+            },
+            true,
+        );
+    }
+
+    fn jam_find(&self, f: impl FnOnce(&Api) -> anyhow::Result<Vec<Track>> + Send + 'static, now: bool) {
+        self.spawn(move |api| match f(api) {
+            Ok(list) => Msg::JamSongs(list.iter().filter_map(Song::of).take(MAX_LIST).collect(), now),
+            Err(e) => Self::err(e),
+        });
+    }
+
+    fn jam_add(&mut self, songs: &[Song], now: bool) {
+        let Some(j) = &self.jam else { return };
+        if songs.is_empty() {
+            return self.notify("En un Jam solo se pueden poner canciones.", true);
+        }
+        if !j.live {
+            return self.notify("Sin conexión con el Jam. Volviendo a entrar…", true);
+        }
+        let now = now && j.is_host();
+        j.add(songs, now);
+        if !now {
+            let n = songs.len();
+            self.notify(if n == 1 { "Añadida al Jam".into() } else { format!("{n} canciones añadidas al Jam") }, false);
+        }
+    }
+
+    /// Mantiene este reproductor donde va el Jam.
+    fn follow_jam(&mut self) {
+        let Some(mut j) = self.jam.take() else { return };
+        for n in j.hear() {
+            match n {
+                News::Joined => {
+                    self.dj.on = false;
+                    self.show_queue = true;
+                    if matches!(self.dialog, Some(Dialog::Jam { .. })) {
+                        self.dialog = None;
+                    }
+                    if self.now.repeat != Repeat::Off {
+                        self.command(Ctl::Repeat(Repeat::Off));
+                    }
+                    // Al crearlo, sigue lo que ya sonaba.
+                    if j.is_host() && j.songs.is_empty() && self.now.playing && api::is_song(&self.now.uri) {
+                        let n = &self.now;
+                        let song = Song { uri: n.uri.clone(), title: n.title.clone(), artists: n.artists.clone(), ms: n.duration_ms, cover: n.cover_large.clone(), ..Default::default() };
+                        j.add(&[song], true);
+                        j.send(json!({ "t": "seek", "ms": n.position() + 400 }));
+                    }
+                }
+                News::People(what) => self.notify(what, false),
+                News::Refused(why) => self.notify(why, true),
+                News::Over(why) => {
+                    self.apply_cross();
+                    return self.notify(why, true);
+                }
+            }
+        }
+        if !j.ready() {
+            self.jam = Some(j);
+            return;
+        }
+        j.songs.iter().for_each(|s| {
+            crate::views::need_fonts(&self.ctx, &s.title);
+            crate::views::need_fonts(&self.ctx, &s.artists);
+        });
+        for s in j.to_find() {
+            let own = owner(&s.uri);
+            // Suena tal cual si se tiene ese servicio.
+            if self.config.fused || own == self.config.service {
+                j.mine.insert(s.uri.clone(), Mine::Here(s.uri));
+                continue;
+            }
+            let on = self.config.service;
+            self.spawn(move |api| {
+                let mine = match api.equivalent(&s.track(&s.uri), on) {
+                    Ok(Match::Same(uri)) => Mine::Here(uri),
+                    _ => Mine::Missing,
+                };
+                Msg::JamMine(s.uri, mine)
+            });
+        }
+        if let Some(s) = j.current().filter(|s| j.warned != s.id && j.mine.get(&s.uri) == Some(&Mine::Missing)) {
+            let text = format!("«{}» no está en {}. Seguirás con la próxima.", s.title, self.config.service.name());
+            j.warned = s.id;
+            self.notify(text, false);
+        }
+        j.check_end();
+        let n = &self.now;
+        let have = Have { uri: n.uri.clone(), title: n.title.clone(), pos: n.position() as i64, ms: n.duration_ms as i64, playing: n.playing, stalled: n.stalled, exact: self.soloist_in_control() };
+        match j.step(&have) {
+            Step::Nothing => {}
+            step @ (Step::Load(_) | Step::Ahead) => {
+                let (skip, position_ms) = if let Step::Load(ms) = step { (0, ms) } else { (1, 0) };
+                let full = j.list(skip);
+                let uris: Vec<String> = full.iter().map(|t| t.uri.clone()).take(MAX_URIS).collect();
+                j.driver.loaded(uris.iter().cloned());
+                self.play(PlayReq { uris, position_ms, shuffle: Some(false), full, jam: true, ..Default::default() });
+            }
+            Step::Seek(ms) => self.command(Ctl::Seek(ms)),
+            Step::Resume | Step::Pause => self.command(Ctl::TogglePlay),
+            Step::Queue(uri) => {
+                if self.soloist_in_control() {
+                    self.order(SoloistCommand::AddToQueue(uri));
+                } else {
+                    self.spawn(move |api| Self::control_result(api.queue(&uri)));
+                }
+            }
+        }
+        self.jam = Some(j);
+    }
+
     /// Salta hasta la canción `index` de la cola.
     pub(crate) fn skip_to(&mut self, index: usize) {
         if self.soloist_in_control() {
-            if let Some(s) = &self.soloist {
-                for _ in 0..=index {
-                    s.send(SoloistCommand::Next);
-                }
-            }
+            (0..=index).for_each(|_| self.order(SoloistCommand::Next));
         } else {
             self.spawn(move |api| {
                 for _ in 0..=index {
@@ -1905,8 +2536,8 @@ impl MicroMusicApp {
         self.volume_live = (v, Instant::now());
         if !self.should_use_soloist() {
             self.send_volume(v);
-        } else if let Some(s) = self.soloist.as_ref().filter(|_| self.sol.is_active) {
-            s.send(SoloistCommand::Volume(v));
+        } else if self.sol.is_active {
+            self.order(SoloistCommand::Volume(v));
         }
     }
 
@@ -1950,6 +2581,15 @@ impl MicroMusicApp {
     pub(crate) fn control(&mut self, c: Ctl) {
         // Como en Spotify: «anterior» vuelve al principio si la canción ya está empezada.
         let c = if matches!(c, Ctl::Prev) && self.now.position() > 3000 { Ctl::Seek(0) } else { c };
+        // En un Jam cada uno tiene su volumen; lo demás es de todos.
+        if self.jam.is_some() && !matches!(c, Ctl::Volume(_)) {
+            return self.jam_control(&c);
+        }
+        self.command(c);
+    }
+
+    /// Lo hace de verdad en el reproductor.
+    fn command(&mut self, c: Ctl) {
         // Actualización optimista para que la interfaz responda al instante.
         match &c {
             Ctl::TogglePlay => {
@@ -1957,26 +2597,38 @@ impl MicroMusicApp {
                 self.now.set_playing(p);
             }
             Ctl::Seek(ms) => self.now.set_position(*ms),
-            Ctl::Volume(v) => self.now.volume = *v,
+            Ctl::Volume(v) => {
+                self.now.volume = *v;
+                if self.tube.is_some() {
+                    self.config.youtube_volume = *v;
+                    self.config.save();
+                }
+            }
             Ctl::Shuffle(on) => self.now.shuffle = *on,
             Ctl::Repeat(r) => self.now.repeat = *r,
             Ctl::Next | Ctl::Prev => {}
         }
 
         if self.should_use_soloist() {
-            let Some(s) = &self.soloist else { return };
+            if self.config.fused && !self.sol.is_active && matches!(c, Ctl::TogglePlay) && self.now.playing && !self.now.uri.is_empty() {
+                // Retomar aquí lo último que sonó.
+                let context_uri = Some(self.now.context_uri.clone()).filter(|c| !c.is_empty());
+                let (uri, position_ms) = (self.now.uri.clone(), self.now.position());
+                return self.play(PlayReq { context_uri, uris: vec![uri.clone()], offset: Some(uri), position_ms, jam: self.jam.is_some(), ..Default::default() });
+            }
+            let s = |c| self.order(c);
             if !self.sol.is_active {
                 // Tiene la sesión pero no es el dispositivo activo: lo activamos.
-                s.send(SoloistCommand::Activate);
+                s(SoloistCommand::Activate);
                 if matches!(c, Ctl::TogglePlay) && self.now.playing && !self.now.uri.is_empty() {
-                    s.send(SoloistCommand::Play(Some(self.now.uri.clone())));
+                    s(SoloistCommand::Play(Some(self.now.uri.clone())));
                     if self.now.position() > 0 {
-                        s.send(SoloistCommand::Seek(self.now.position()));
+                        s(SoloistCommand::Seek(self.now.position()));
                     }
                     return;
                 }
             }
-            s.send(match c {
+            s(match c {
                 Ctl::TogglePlay if self.now.playing => SoloistCommand::Play(None),
                 Ctl::TogglePlay => SoloistCommand::Pause,
                 Ctl::Next => SoloistCommand::Next,
@@ -2029,7 +2681,7 @@ impl MicroMusicApp {
     /// Guarda o quita de la biblioteca cualquier cosa: canción, álbum, artista, podcast…
     pub(crate) fn set_saved(&mut self, uri: String, saved: bool) {
         self.saved.insert(uri.clone(), saved);
-        let in_library = !uri.starts_with("spotify:track:") && !uri.starts_with("spotify:episode:");
+        let in_library = !api::is_song(&uri) && !uri.starts_with("spotify:episode:");
         self.spawn_stream(move |api, send| match api.set_saved(&uri, saved) {
             Ok(()) if in_library => {
                 send(Msg::LibraryChanged(if saved { "Añadido a tu biblioteca" } else { "Quitado de tu biblioteca" }.into()))
@@ -2042,9 +2694,18 @@ impl MicroMusicApp {
         });
     }
 
+    pub(crate) fn delete_playlist(&mut self, uri: String) {
+        self.saved.remove(&uri);
+        self.spawn(move |api| match api.delete_playlist(&uri) {
+            Ok(()) => Msg::LibraryChanged("Playlist eliminada".into()),
+            Err(e) => Self::err(e),
+        });
+    }
+
     pub(crate) fn save_playlist_dialog(&mut self) {
         let Some(Dialog::Playlist(f)) = self.dialog.take() else { return };
-        let PlaylistForm { id, name, description, public, add, picture, .. } = f;
+        let PlaylistForm { id, name, description, public, on, add, picture, .. } = f;
+        let twin = add.first().and_then(|u| self.twin_of(u));
         let name = name.trim().to_owned();
         // La imagen va aparte: si falla, la playlist se queda igualmente guardada.
         let send_picture = move |api: &Api, id: &str| -> Option<String> {
@@ -2055,30 +2716,42 @@ impl MicroMusicApp {
             }
             e.map(|e| if e.contains("scope") { "falta tu permiso: pulsa «Renovar acceso»".into() } else { e })
         };
-        self.spawn(move |api| match id {
-            Some(id) => match api.edit_playlist(&id, &name, description.trim(), public) {
+        self.spawn_stream(move |api, send| match id {
+            Some(id) => send(match api.edit_playlist(&id, &name, description.trim(), public) {
                 Ok(()) => Msg::ContentChanged(match send_picture(api, &id) {
                     None => "Playlist actualizada".into(),
                     Some(e) => format!("Error con la imagen: {e}"),
                 }),
                 Err(e) => Self::err(e),
-            },
+            }),
             None => {
-                let created = api.create_playlist(&name, description.trim(), public).and_then(|p| {
-                    if !add.is_empty() {
-                        api.add_to_playlist(&p.id, &add)?;
+                let p = match api.create_playlist(on, &name, description.trim(), public) {
+                    Ok(p) => p,
+                    Err(e) => return send(Self::err(e)),
+                };
+                let mut doubt = None;
+                for uri in add {
+                    match put(api, &p.id, &p.name, uri, twin.clone()) {
+                        Ok(Put::Done) => {}
+                        Ok(Put::Doubt(d)) => doubt = Some(d),
+                        Err(e) => send(Self::err(e)),
                     }
-                    Ok(p)
-                });
-                match created {
-                    Ok(p) => {
-                        let e = send_picture(api, &p.id);
-                        Msg::PlaylistCreated(p, e)
-                    }
-                    Err(e) => Self::err(e),
                 }
+                let e = send_picture(api, &p.id);
+                send(Msg::PlaylistCreated(p, e));
+                doubt.into_iter().for_each(|d| send(Msg::Doubt(d)));
             }
         });
+    }
+
+    /// La misma canción en el otro servicio, si ya se sabe por lo que hay en pantalla.
+    fn twin_of(&self, uri: &str) -> Option<String> {
+        let found = self.search.iter().flat_map(|s| &s.tracks).flat_map(|p| &p.items);
+        let shown: &[Track] = match &self.content {
+            Content::Home { recent, .. } => recent,
+            _ => &[],
+        };
+        found.chain(shown).chain(self.dj.tracks()).find(|t| t.uri == uri)?.twin.clone()
     }
 
     /// Abre el selector de archivos para la portada, o usa el archivo soltado en la ventana.
@@ -2100,9 +2773,11 @@ impl MicroMusicApp {
 
     pub(crate) fn add_to_playlist(&mut self, id: String, name: String, uri: String) {
         let open = self.view == View::Playlist(id.clone());
-        self.spawn(move |api| match api.add_to_playlist(&id, &[uri]) {
-            Ok(()) if open => Msg::ContentChanged(format!("Añadida a «{name}»")),
-            Ok(()) => Msg::Info(format!("Añadida a «{name}»")),
+        let twin = self.twin_of(&uri);
+        self.spawn(move |api| match put(api, &id, &name, uri, twin) {
+            Ok(Put::Doubt(d)) => Msg::Doubt(d),
+            Ok(Put::Done) if open => Msg::ContentChanged(format!("Añadida a «{name}»")),
+            Ok(Put::Done) => Msg::Info(format!("Añadida a «{name}»")),
             Err(e) => Self::err(e),
         });
     }
@@ -2147,12 +2822,13 @@ impl MicroMusicApp {
     }
 
     fn refresh_queue(&self) {
-        match &self.soloist {
-            Some(s) if self.soloist_in_control() => s.send(SoloistCommand::GetQueue),
-            _ => self.spawn(|api| match api.play_queue() {
+        if self.soloist_in_control() {
+            self.order(SoloistCommand::GetQueue);
+        } else {
+            self.spawn(|api| match api.play_queue() {
                 Ok(q) => Msg::Queue(q),
                 Err(_) => Msg::Info(String::new()),
-            }),
+            });
         }
     }
 
@@ -2165,6 +2841,9 @@ impl MicroMusicApp {
     }
 
     pub(crate) fn transfer(&mut self, id: String, name: String) {
+        if self.config.fused && owner(&self.now.uri) == Service::Youtube && self.sol.is_active {
+            return self.notify("Las canciones de YouTube Music solo pueden sonar en este PC.", true);
+        }
         let play = self.now.playing;
         self.last_poll = Instant::now();
         self.spawn(move |api| match api.transfer(&id, play) {
@@ -2191,12 +2870,35 @@ impl MicroMusicApp {
     fn process_messages(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                Msg::LoggedIn(api, user) => {
+                Msg::LoggedIn(api, ..) if api.is_fused() != self.config.fused || api.only_youtube() != self.youtube() => {
+                    // Se entró en el otro servicio, o es de uno que ya no se usa.
+                    let of = if api.only_youtube() { Service::Youtube } else { Service::Spotify };
+                    if !api.is_fused() && self.login_pending && self.login_of == of {
+                        self.login_pending = false;
+                        self.links[of as usize] = true;
+                        if self.config.fused {
+                            self.change(|_| {});
+                        }
+                        self.notify(format!("{} conectado", of.name()), false);
+                    }
+                }
+                // Se volvió a preguntar por la cuenta que faltaba y sigue sin responder.
+                Msg::LoggedIn(api, _, None) if api.is_fused() && self.user.is_some() => {
+                    self.profile_pending = false;
+                    self.last_profile = Instant::now();
+                }
+                Msg::LoggedIn(api, user, other) => {
+                    let same = api.catalog().is_none_or(|c| self.tube.as_ref().is_some_and(|t| t.plays_from(c)));
                     self.login_pending = false;
                     self.session_expired = false;
                     self.profile_pending = false;
+                    self.links[self.config.service as usize] = true;
                     self.api = Some(api);
                     self.user = Some(user);
+                    self.tube_user = other;
+                    if !same {
+                        self.start_tube();
+                    }
                     if self.setup.is_some() {
                         self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     }
@@ -2217,7 +2919,7 @@ impl MicroMusicApp {
                     // Sin conexión no se pierde la sesión: `tick` lo reintenta.
                     self.profile_pending = false;
                     self.last_profile = Instant::now();
-                    if e.starts_with(auth::EXPIRED) {
+                    if is_expired(&e) {
                         self.handle_error(e);
                     } else if self.api.is_some() && self.user.is_none() {
                         let e = friendly(&e);
@@ -2230,7 +2932,7 @@ impl MicroMusicApp {
                 Msg::Library(l) if self.api.is_some() => self.set_library(l),
                 Msg::Library(_) => {}
                 Msg::LibraryFailed(e) => {
-                    if e.starts_with(auth::EXPIRED) {
+                    if is_expired(&e) {
                         self.handle_error(e);
                     } else if self.library_loaded {
                         self.notify(friendly(&e), true);
@@ -2245,7 +2947,8 @@ impl MicroMusicApp {
                             l.tracks.iter().for_each(|t| self.fonts_for(t));
                             self.loading = matches!(self.view, View::Liked | View::Playlist(_) | View::Show(_));
                         }
-                        Content::Home { recent, top_tracks, .. } => {
+                        Content::Home { recent, top_tracks, mixes, .. } => {
+                            mixes.iter().for_each(|p| crate::views::need_fonts(&self.ctx, &p.name));
                             recent.iter().chain(top_tracks).for_each(|t| self.fonts_for(t));
                             self.home_cache = Some((Instant::now(), c.clone()));
                             self.loading = false;
@@ -2266,7 +2969,7 @@ impl MicroMusicApp {
                 }
                 Msg::Append(seq, mut t) if self.is_current(seq) => {
                     t.iter().for_each(|t| self.fonts_for(t));
-                    if self.view == View::Liked {
+                    if self.view == View::Liked || self.view == View::Playlist("LM".into()) {
                         self.saved.extend(t.iter().map(|t| (t.uri.clone(), true)));
                     }
                     if let Content::Tracks(l) = &mut self.content {
@@ -2276,7 +2979,7 @@ impl MicroMusicApp {
                 Msg::Loaded(seq) if self.is_current(seq) => self.loading = false,
                 Msg::LoadFailed(seq, e) if self.is_current(seq) => {
                     self.loading = false;
-                    if e.starts_with(auth::EXPIRED) {
+                    if is_expired(&e) {
                         self.handle_error(e);
                         continue;
                     }
@@ -2308,7 +3011,7 @@ impl MicroMusicApp {
                 Msg::PlaybackFailed(e) => {
                     // El sondeo se repite solo: un fallo suelto no merece un aviso.
                     self.poll_pending = false;
-                    if e.starts_with(auth::EXPIRED) {
+                    if is_expired(&e) {
                         self.handle_error(e);
                     }
                 }
@@ -2317,7 +3020,7 @@ impl MicroMusicApp {
                     self.asked_saved.remove(u);
                 }),
                 Msg::PlayFallback(uri, err) => {
-                    if err.starts_with(auth::EXPIRED) {
+                    if is_expired(&err) {
                         self.handle_error(err);
                     } else if let (Some(s), true, false) = (&self.soloist, self.soloist_ready(), uri.contains(":collection")) {
                         s.send(SoloistCommand::Activate);
@@ -2342,6 +3045,19 @@ impl MicroMusicApp {
                         None => self.notify(format!("Playlist «{}» creada", p.name), false),
                         Some(e) => self.notify(format!("Playlist creada, pero sin imagen: {e}"), true),
                     }
+                }
+                Msg::Doubt(d) if d.options.is_empty() => {
+                    self.notify(format!("«{}» no está en {}", d.song, owner(&d.id).name()), true);
+                }
+                Msg::JamSongs(songs, now) => self.jam_add(&songs, now),
+            Msg::JamMine(uri, mine) => {
+                if let Some(j) = &mut self.jam {
+                    j.mine.insert(uri, mine);
+                }
+            }
+            Msg::Doubt(d) => {
+                    d.options.iter().for_each(|t| self.fonts_for(t));
+                    self.dialog = Some(Dialog::Choose(d));
                 }
                 Msg::LibraryChanged(text) => {
                     self.load_library();
@@ -2397,6 +3113,20 @@ impl MicroMusicApp {
         while let Some(e) = self.sol_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.handle_soloist(e);
         }
+        while let Some(e) = self.side_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.hear_side(e);
+        }
+        for (of, e) in self.api.as_ref().map(|a| a.troubles()).unwrap_or_default() {
+            if is_expired(&e) {
+                self.handle_error(e);
+                break;
+            }
+            // Falló uno de los dos: se ve lo del otro, y basta con decirlo de vez en cuando.
+            if self.last_trouble.is_none_or(|t| t.elapsed() > Duration::from_secs(120)) {
+                self.last_trouble = Some(Instant::now());
+                self.notify(format!("{} no responde. De momento ves solo lo de {}.", of.name(), of.other().name()), true);
+            }
+        }
         let keys = self.media.as_ref().map(|m| m.poll()).unwrap_or_default();
         let clicks = self.taskbar.as_ref().map(|t| t.poll()).unwrap_or_default();
         for k in keys.into_iter().chain(clicks) {
@@ -2418,6 +3148,7 @@ impl MicroMusicApp {
             let changed = self.now.uri != t.uri;
             if changed && self.sleep == Some(Sleep::EndOfTrack) && !self.now.uri.is_empty() {
                 self.sleep = None;
+                self.leave_jam();
                 self.spawn(|api| match api.pause() {
                     Ok(()) => Msg::Info("Temporizador: música en pausa".into()),
                     Err(e) => Self::err(e),
@@ -2484,8 +3215,9 @@ impl MicroMusicApp {
     }
 
     fn tick(&mut self) {
+        self.answer_invite();
         // Sondeo de la Web API solo cuando NO controlamos vía Soloist (modo mando).
-        if self.user.is_some() && !self.soloist_in_control() && !self.poll_pending {
+        if self.user.is_some() && !self.youtube() && !self.soloist_in_control() && !self.poll_pending {
             let interval = if self.now.playing { 3 } else { 8 };
             if self.last_poll.elapsed() >= Duration::from_secs(interval) {
                 self.last_poll = Instant::now();
@@ -2497,13 +3229,16 @@ impl MicroMusicApp {
             }
         }
         // Sesión guardada pero sin red al arrancar: seguimos intentándolo.
-        if self.api.is_some() && self.user.is_none() && !self.profile_pending && self.last_profile.elapsed() > Duration::from_secs(15) {
+        let missing = self.user.is_none() || (self.config.fused && self.tube_user.is_none());
+        let wait = Duration::from_secs(if self.user.is_none() { 15 } else { 60 });
+        if self.api.is_some() && missing && !self.profile_pending && self.last_profile.elapsed() > wait {
             self.load_profile();
         }
         self.follow_dj();
+        self.follow_jam();
         self.ask_saved();
-        if self.config.stats {
-            self.stats.tick(self.now.playing, Instant::now(), stats::local_now());
+        if self.counting() {
+            self.count();
         }
         if self.search_typed.is_some_and(|t| t.elapsed() >= Duration::from_millis(380)) {
             self.run_search();
@@ -2520,7 +3255,7 @@ impl MicroMusicApp {
                 self.notify("Tu salida de audio no permite el modo exclusivo. Lo hemos apagado.", true);
                 return;
             }
-            self.sol = SoloistStatus { message: format!("El reproductor se cerró (código {code})"), ..Default::default() };
+            self.reset_sol(format!("El reproductor se cerró (código {code})"));
             if code == 10 {
                 self.sol.days_left = Some(0);
                 self.sol.message = "Esta versión del reproductor ha caducado".into();
@@ -2541,6 +3276,7 @@ impl MicroMusicApp {
         if let Some(Sleep::At(t)) = self.sleep {
             if Instant::now() >= t {
                 self.sleep = None;
+                self.leave_jam();
                 if self.now.playing {
                     self.control(Ctl::TogglePlay);
                 }
@@ -2624,7 +3360,45 @@ fn arrange(tracks: &[Track], filter: &str, sort: Sort, desc: bool) -> Vec<usize>
     v
 }
 
-/// Las descripciones de playlists traen HTML (enlaces y entidades).
+fn forget_session(of: Service) {
+    match of {
+        Service::Youtube => youtube::session::Session::delete(),
+        Service::Spotify => Tokens::delete(),
+    }
+}
+
+/// Lo escuchado; con los dos servicios, primero Spotify y aparte YouTube Music.
+fn load_stats(c: &Config) -> (Stats, Option<Stats>) {
+    if c.fused { (Stats::load(Service::Spotify), Some(Stats::load(Service::Youtube))) } else { (Stats::load(c.service), None) }
+}
+
+enum Put {
+    Done,
+    Doubt(Doubt),
+}
+
+/// Añade una canción a una playlist. Si es del otro servicio, busca antes su equivalente.
+fn put(api: &Api, id: &str, name: &str, uri: String, twin: Option<String>) -> anyhow::Result<Put> {
+    let on = owner(id);
+    let uri = if owner(&uri) == on || !api.is_fused() {
+        uri
+    } else if let Some(t) = twin.filter(|t| owner(t) == on) {
+        t
+    } else {
+        let song = api.songs(&[uri])?.pop().ok_or_else(|| anyhow::anyhow!("Esa canción ya no está disponible."))?;
+        match api.equivalent(&song, on)? {
+            Match::Same(uri) => uri,
+            Match::Maybe(options) => return Ok(Put::Doubt(Doubt { id: id.into(), name: name.into(), song: song.name, options })),
+        }
+    };
+    api.add_to_playlist(id, &[uri])?;
+    Ok(Put::Done)
+}
+
+fn is_expired(e: &str) -> bool {
+    e.starts_with(auth::EXPIRED) || e.starts_with(youtube::session::EXPIRED)
+}
+
 /// Explica un fallo de carga sin tecnicismos.
 fn friendly(e: &str) -> String {
     if e.contains("client scope") {
@@ -2640,6 +3414,7 @@ fn friendly(e: &str) -> String {
     }
 }
 
+/// Las descripciones de playlists traen HTML (enlaces y entidades).
 fn plain_text(html: &str) -> String {
     let mut out = String::new();
     let mut tag = false;
@@ -2659,7 +3434,7 @@ fn plain_text(html: &str) -> String {
 
 impl eframe::App for MicroMusicApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.stats.finish();
+        self.finish_stats();
     }
 
     #[cfg(feature = "pruebas")]
@@ -2675,7 +3450,13 @@ impl eframe::App for MicroMusicApp {
         crate::covers::sweep(ctx);
 
         // En reposo solo repintamos para el sondeo, así la app casi no consume CPU.
-        let next = if self.now.playing { 500 } else { 1500 };
+        let next = match &self.jam {
+            // Cerca de un cambio de canción hay que ser puntual.
+            Some(j) if j.playing && j.at_edge() => 100,
+            Some(_) => 400,
+            None if self.now.playing => 500,
+            None => 1500,
+        };
         ctx.request_repaint_after(Duration::from_millis(next));
     }
 }
@@ -2726,6 +3507,8 @@ mod tests {
     fn view_from_uri() {
         assert_eq!(View::from_uri("spotify:album:abc"), Some(View::Album("abc".into())));
         assert_eq!(View::from_uri("spotify:track:abc"), None);
+        assert_eq!(View::from_uri("youtube:playlist:LM"), Some(View::Playlist("LM".into())));
+        assert_eq!(View::from_uri("youtube:artist:UCx"), Some(View::Artist("UCx".into())));
         assert_eq!(View::from_uri(""), None);
     }
 

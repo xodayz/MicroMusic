@@ -6,8 +6,8 @@ use crate::settings::name_of;
 use crate::skeleton;
 use crate::stats::{self, Bar, Span};
 use crate::themes::th;
-use crate::views::{popup, 
-    artist_card, bold, card, chip, cover, ic, icon_at, icon_button, muted, nav, primary_button, reveal, section, shelf, track_row, Action, Actions, Card, ListSrc, RowOpts,
+use crate::views::{
+    artist_card, bold, card, chip, cover, ic, icon_at, icon_button, muted, nav, popup, primary_button, reveal, section, shelf, track_row, Action, Actions, Card, ListSrc, RowOpts,
 };
 use egui::{pos2, vec2, Align, Align2, FontId, Layout, Pos2, Rect, ScrollArea, Sense, Stroke, Ui, Vec2};
 
@@ -53,26 +53,34 @@ pub(crate) fn view(app: &MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
                     if ui.add(stats).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         actions.push(Action::Nav(View::Stats));
                     }
-                    if icon_button(ui, ic::EDIT, 15.0, th().muted, "Editar tu perfil en Spotify").clicked() {
+                    if !app.youtube() && icon_button(ui, ic::EDIT, 15.0, th().muted, "Editar tu perfil en Spotify").clicked() {
                         actions.push(Action::Open(format!("https://open.spotify.com/user/{}", user.id)));
                     }
                 });
             });
         });
 
-        section(ui, "Lo que más escuchas");
-        ui.horizontal(|ui| {
+        section(ui, if app.youtube() { "Lo que has escuchado hace poco" } else { "Lo que más escuchas" });
+        // YouTube Music solo da el historial, sin periodos.
+        if !app.youtube() {
+            ui.horizontal(|ui| {
             for (label, r) in [("Último mes", "short_term"), ("6 meses", "medium_term"), ("Un año", "long_term")] {
                 if chip(ui, label, app.top_range == r).clicked() && app.top_range != r {
                     actions.push(Action::TopRange(r));
                 }
             }
-        });
-        ui.add_space(6.0);
+            });
+            ui.add_space(6.0);
+        }
         most_played(app, ui, actions);
 
-        items(ui, "Playlists públicas", &public, actions);
-        items(ui, "Playlists privadas", &private, actions);
+        if app.youtube() {
+            // Su biblioteca no dice cuáles son públicas.
+            items(ui, "Tus playlists", &private, actions);
+        } else {
+            items(ui, "Playlists públicas", &public, actions);
+            items(ui, "Playlists privadas", &private, actions);
+        }
         items(ui, "Artistas que sigues", &followed, actions);
         ui.add_space(20.0);
     });
@@ -104,7 +112,7 @@ fn most_played(app: &MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
                     track_row(app, ui, i, t, o, actions);
                 }
             });
-            if top_tracks.len() > 5 && ui.link("Ver todas las canciones").clicked() {
+            if top_tracks.len() > 5 && ui.link(if app.youtube() { "Ver el historial" } else { "Ver todas las canciones" }).clicked() {
                 actions.push(Action::Nav(View::Top));
             }
         }
@@ -137,6 +145,7 @@ fn items(ui: &mut Ui, title: &str, list: &[&LibItem], actions: &mut Actions) {
                 play: Some(Action::PlayContext(it.uri.clone(), false)),
                 open: nav(&it.uri),
                 uri: &it.uri,
+                twin: None,
             };
             card(ui, c, actions);
         }
@@ -146,10 +155,10 @@ fn items(ui: &mut Ui, title: &str, list: &[&LibItem], actions: &mut Actions) {
 // ───────────────────────────── Estadísticas ─────────────────────────────
 
 pub(crate) fn stats_view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
-    let empty = app.stats.is_empty();
+    let empty = app.listened().is_empty();
     ui.horizontal(|ui| {
         ui.label(bold("Estadísticas", 28.0));
-        if app.config.stats || !empty {
+        if app.counting() || !empty {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
                 let resp = icon_at(ui, r, ic::MORE, 16.0, th().muted, "Opciones");
@@ -161,8 +170,8 @@ pub(crate) fn stats_view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Act
                     ui.set_min_width(150.0);
                     ui.visuals_mut().widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
                     ui.with_layout(Layout::top_down_justified(Align::LEFT), |ui| {
-                        if ui.button(if app.config.stats { "Dejar de contar" } else { "Volver a contar" }).clicked() {
-                            actions.push(Action::CountStats(!app.config.stats));
+                        if ui.button(if app.counting() { "Dejar de contar" } else { "Volver a contar" }).clicked() {
+                            actions.push(Action::CountStats(!app.counting()));
                         }
                         if !empty && ui.button("Borrar todo…").clicked() {
                             actions.push(Action::Dialog(Dialog::ClearStats));
@@ -172,8 +181,8 @@ pub(crate) fn stats_view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Act
             });
         }
     });
-    if !app.config.stats && empty {
-        return ask(ui, actions);
+    if !app.counting() && empty {
+        return ask(ui, !app.youtube(), actions);
     }
     if empty {
         ui.label(muted("Aún no hay nada. Se cuenta la música que suena con MicroMusic abierto."));
@@ -181,6 +190,7 @@ pub(crate) fn stats_view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Act
     }
     let (today, _) = stats::local_now();
     let span = app.stats_span;
+    let stats = app.listened();
     ScrollArea::vertical().id_salt("stats").auto_shrink([false, false]).show(ui, |ui| {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -189,14 +199,14 @@ pub(crate) fn stats_view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Act
                     app.stats_span = s;
                 }
             }
-            if !app.config.stats {
+            if !app.counting() {
                 ui.label(muted("En pausa"));
             }
         });
-        let bars = app.stats.bars(span, today);
-        let hours = app.stats.hours(span, today);
+        let bars = stats.bars(span, today);
+        let hours = stats.hours(span, today);
         ui.add_space(14.0);
-        facts(ui, &bars, &hours, app.stats.streak(today));
+        facts(ui, &bars, &hours, stats.streak(today));
 
         section(ui, if span == Span::Year { "Por mes" } else { "Por día" });
         let values: Vec<u32> = bars.iter().map(|b| b.secs).collect();
@@ -219,13 +229,15 @@ pub(crate) fn stats_view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Act
 }
 
 /// Antes de contar nada: qué se guarda y qué dice Spotify.
-fn ask(ui: &mut Ui, actions: &mut Actions) {
+fn ask(ui: &mut Ui, spotify: bool, actions: &mut Actions) {
     ui.add_space(6.0);
     ui.scope(|ui| {
         ui.set_max_width(560.0);
         ui.label("Cuenta los minutos que escuchas por día y hora. No apunta qué canciones son y no sale de este PC. Se borra al cerrar sesión.");
-        ui.add_space(6.0);
-        ui.label("Las normas de Spotify para desarrolladores no permiten llevar estadísticas de uso, y no hacen excepción con las personales. Si lo activas, es decisión tuya.");
+        if spotify {
+            ui.add_space(6.0);
+            ui.label("Las normas de Spotify para desarrolladores no permiten llevar estadísticas de uso, y no hacen excepción con las personales. Si lo activas, es decisión tuya.");
+        }
     });
     ui.add_space(12.0);
     if primary_button(ui, "Activar").clicked() {

@@ -5,18 +5,23 @@
 //! pelearnos con el "borrow checker" (no podemos leer `app.content` y a la vez
 //! llamar a `app.play(...)`, que necesita `&mut app`).
 
-use crate::api::{self, AlbumRef, Artist, Show, Track};
+use crate::api::{self, AlbumRef, Artist, Playlist, Show, Track};
 use crate::app::{
     Content, Ctl, Dialog, LibFilter, ListKind, MicroMusicApp, PlayReq, PlaylistForm, Repeat, SearchTab, Sleep, Sort, Update, View,
 };
 use crate::skeleton;
 use crate::vinyl;
+use crate::config::Service;
+use crate::fusion::owner;
+use crate::jam::{Jam, Mine};
+use crate::marks;
 use crate::themes::{self, th, DANGER};
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
     pos2, vec2, Align, Align2, Color32, CursorIcon, FontFamily, FontId, Key, Layout, Modifiers, Pos2, Rect, Response,
     RichText, ScrollArea, Sense, Stroke, TextFormat, Ui, UiBuilder, Vec2,
 };
+use serde_json::json;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
@@ -65,6 +70,7 @@ pub(crate) mod ic {
     pub const KEYBOARD: char = '\u{E765}';
     pub const FOLDER: char = '\u{E8B7}';
     pub const CHEVRON_DOWN: char = '\u{E70D}';
+    pub const PEOPLE: char = '\u{E716}';
     pub const STATS: char = '\u{E9D2}';
 }
 
@@ -118,10 +124,15 @@ pub(crate) enum Action {
     CountStats(bool),
     ClearStats,
     Exclusive(bool),
+    Service(Service),
+    /// Entrar en un servicio, o salir de él.
+    Link(Service),
+    Unlink(Service),
+    Fuse(bool),
+    Prefer(Service),
     Copy(String),
     Open(String),
     Login,
-    Logout,
     SearchTyped,
     SearchNow,
     SearchTab(SearchTab),
@@ -147,6 +158,12 @@ pub(crate) enum Action {
     ToggleNow,
     ToggleMini,
     SetSleep(Option<Sleep>),
+    /// Entrar con ese código y apodo; sin código, crear uno.
+    EnterJam(String, String),
+    LeaveJam,
+    /// Pasar a una canción del Jam, o quitarla.
+    JamGo(u64),
+    JamDrop(u64),
 }
 
 pub(crate) type Actions = Vec<Action>;
@@ -498,8 +515,18 @@ fn heart(ui: &mut Ui, rect: Rect, app: &MicroMusicApp, uri: &str, size: f32, onl
 
 /// Enlace web de una URI: spotify:album:x → https://open.spotify.com/album/x
 fn web_url(uri: &str) -> String {
-    let mut p = uri.split(':').skip(1);
-    format!("https://open.spotify.com/{}/{}", p.next().unwrap_or(""), p.next().unwrap_or(""))
+    let mut p = uri.split(':');
+    let (service, kind, id) = (p.next().unwrap_or(""), p.next().unwrap_or(""), p.next().unwrap_or(""));
+    if service != "youtube" {
+        return format!("https://open.spotify.com/{kind}/{id}");
+    }
+    let path = match kind {
+        "track" => "watch?v=",
+        "playlist" => "playlist?list=",
+        "artist" => "channel/",
+        _ => "browse/",
+    };
+    format!("https://music.youtube.com/{path}{id}")
 }
 
 // ───────────────────────────── Tarjetas ─────────────────────────────
@@ -519,6 +546,8 @@ pub(crate) struct Card<'a> {
     pub(crate) play: Option<Action>,
     pub(crate) open: Option<Action>,
     pub(crate) uri: &'a str,
+    /// La misma canción en el otro servicio.
+    pub(crate) twin: Option<&'a str>,
 }
 
 pub(crate) fn card(ui: &mut Ui, c: Card, actions: &mut Actions) {
@@ -534,8 +563,10 @@ pub(crate) fn card(ui: &mut Ui, c: Card, actions: &mut Actions) {
     if hovered {
         ui.painter().rect_filled(img, radius, Color32::from_black_alpha(70));
     }
-    text_bold(ui, pos2(img.left(), img.bottom() + 8.0), c.title, 14.0, th().text, CARD);
-    text(ui, pos2(img.left(), img.bottom() + 28.0), c.subtitle, 12.0, th().muted, CARD);
+    let w = CARD - marks::width(c.uri, c.twin);
+    text_bold(ui, pos2(img.left(), img.bottom() + 8.0), c.title, 14.0, th().text, w);
+    text(ui, pos2(img.left(), img.bottom() + 28.0), c.subtitle, 12.0, th().muted, w);
+    marks::paint(ui.painter(), pos2(img.right(), img.bottom() + 27.0), c.uri, c.twin, 1.0);
     if let (true, Some(play)) = (hovered, c.play) {
         if play_circle(ui, play_rect, ic::PLAY, "Reproducir").clicked() {
             actions.push(play);
@@ -554,7 +585,7 @@ pub(crate) fn link_menu(ui: &mut Ui, uri: &str, actions: &mut Actions) {
         actions.push(Action::Copy(web_url(uri)));
         ui.close_menu();
     }
-    if ui.button("Abrir en Spotify").clicked() {
+    if ui.button(if uri.starts_with("youtube:") { "Abrir en YouTube Music" } else { "Abrir en Spotify" }).clicked() {
         actions.push(Action::Open(web_url(uri)));
         ui.close_menu();
     }
@@ -562,6 +593,21 @@ pub(crate) fn link_menu(ui: &mut Ui, uri: &str, actions: &mut Actions) {
 
 pub(crate) fn nav(uri: &str) -> Option<Action> {
     View::from_uri(uri).map(Action::Nav)
+}
+
+fn playlist_card(ui: &mut Ui, p: &Playlist, actions: &mut Actions) {
+    let c = Card {
+        title: &p.name,
+        subtitle: p.owner.display_name.as_deref().unwrap_or(""),
+        image: api::pick_image(&p.images, 160),
+        round: false,
+        icon: ic::NOTE,
+        play: Some(Action::PlayContext(p.uri.clone(), false)),
+        open: nav(&p.uri),
+        uri: &p.uri,
+        twin: None,
+    };
+    card(ui, c, actions);
 }
 
 /// En la página del artista (`own_page`) sobra repetir su nombre y el tipo de disco.
@@ -586,6 +632,7 @@ fn album_card(ui: &mut Ui, a: &AlbumRef, own_page: bool, actions: &mut Actions) 
             play: Some(Action::PlayContext(a.uri.clone(), false)),
             open: nav(&a.uri),
             uri: &a.uri,
+            twin: None,
         },
         actions,
     );
@@ -603,6 +650,7 @@ pub(crate) fn artist_card(ui: &mut Ui, a: &Artist, actions: &mut Actions) {
             play: Some(Action::PlayContext(a.uri.clone(), false)),
             open: nav(&a.uri),
             uri: &a.uri,
+            twin: None,
         },
         actions,
     );
@@ -620,6 +668,7 @@ fn show_card(ui: &mut Ui, s: &Show, actions: &mut Actions) {
             play: None,
             open: nav(&s.uri),
             uri: &s.uri,
+            twin: None,
         },
         actions,
     );
@@ -712,7 +761,12 @@ pub(crate) fn track_row(app: &MicroMusicApp, ui: &mut Ui, pos: usize, t: &Track,
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
     }
-    let (x, title_w, album_x) = columns(rect, o.show_cover, o.show_album);
+    let (x, mut title_w, album_x) = columns(rect, o.show_cover, o.show_album);
+    // En una playlist o un disco son todas del mismo: ya lo dice la cabecera.
+    if !matches!(o.src, ListSrc::Content | ListSrc::Popular) {
+        marks::paint(ui.painter(), pos2(x + title_w, rect.center().y), &t.uri, t.twin.as_deref(), 1.0);
+        title_w -= marks::width(&t.uri, t.twin.as_deref());
+    }
 
     // Arrastrar: reordenar en tu playlist o soltar sobre una playlist de la barra lateral.
     if !t.is_local {
@@ -882,6 +936,7 @@ pub fn draw(app: &mut MicroMusicApp, ctx: &egui::Context) {
         crate::frame::show(ctx, false);
         return;
     }
+    marks::show(app.config.fused);
     let mut actions = Vec::new();
     shortcuts(app, ctx, &mut actions);
 
@@ -970,7 +1025,8 @@ fn apply(app: &mut MicroMusicApp, ctx: &egui::Context, action: Action) {
             let Content::Tracks(l) = &app.content else { return };
             let uris: Vec<String> = l.tracks.iter().filter(|t| !t.is_local).map(|t| t.uri.clone()).take(100).collect();
             let context_uri = l.context_uri.clone();
-            app.play(PlayReq { context_uri, uris, shuffle: shuffle.then_some(true), ..Default::default() });
+            let full = if app.config.fused && !app.loading { l.tracks.iter().filter(|t| !t.is_local).cloned().collect() } else { Vec::new() };
+            app.play(PlayReq { context_uri, uris, shuffle: shuffle.then_some(true), full, ..Default::default() });
         }
         Action::Queue(uri) => app.add_to_queue(uri),
         Action::SkipTo(i) => app.skip_to(i),
@@ -978,8 +1034,22 @@ fn apply(app: &mut MicroMusicApp, ctx: &egui::Context, action: Action) {
         Action::AddTo { id, name, uri } => app.add_to_playlist(id, name, uri),
         Action::RemoveFrom(uri) => app.remove_from_playlist(uri),
         Action::Move(from, to) => app.move_track(from, to),
-        Action::Dialog(d) => app.dialog = Some(d),
+        Action::Dialog(mut d) => {
+            if let Dialog::Playlist(f) = &mut d {
+                f.on = match (&f.id, app.config.fused) {
+                    (_, false) => app.config.service,
+                    (Some(id), _) => owner(id),
+                    // La canción con la que empieza decide dónde.
+                    (None, _) => f.add.first().map_or(app.config.preferred, |u| owner(u)),
+                };
+            }
+            app.dialog = Some(d);
+        }
         Action::CloseDialog => {
+            // Cerrar mientras se entra es arrepentirse.
+            if matches!(app.dialog, Some(Dialog::Jam { .. })) && app.jam.as_ref().is_some_and(|j| !j.ready()) {
+                app.leave_jam();
+            }
             if let Some(Dialog::News(_)) = app.dialog.take() {
                 crate::news::seen(&mut app.config);
             }
@@ -987,7 +1057,7 @@ fn apply(app: &mut MicroMusicApp, ctx: &egui::Context, action: Action) {
         Action::SubmitPlaylist => app.save_playlist_dialog(),
         Action::DeletePlaylist(uri) => {
             app.dialog = None;
-            app.set_saved(uri, false);
+            app.delete_playlist(uri);
             app.navigate(View::Library);
         }
         Action::ToggleFolder(i) => app.toggle_folder(i),
@@ -995,13 +1065,17 @@ fn apply(app: &mut MicroMusicApp, ctx: &egui::Context, action: Action) {
         Action::RemoveFolder(i) => app.remove_folder(i),
         Action::SubmitFolder => app.save_folder_dialog(),
         Action::CountStats(on) => {
-            app.config.stats = on;
-            app.config.save();
+            app.set_counting(on);
         }
         Action::ClearStats => {
             app.dialog = None;
             app.clear_stats();
         }
+        Action::Service(s) => app.set_service(s),
+        Action::Link(s) => app.link(s),
+        Action::Unlink(s) => app.unlink(s),
+        Action::Fuse(on) => app.set_fused(on),
+        Action::Prefer(s) => app.set_preferred(s),
         Action::Exclusive(on) => {
             app.config.exclusive = on;
             app.config.save();
@@ -1017,7 +1091,6 @@ fn apply(app: &mut MicroMusicApp, ctx: &egui::Context, action: Action) {
             }
         }
         Action::Login => app.login(),
-        Action::Logout => app.logout(),
         Action::SearchTyped => app.search_changed(),
         Action::SearchNow => app.run_search(),
         Action::SearchTab(t) => {
@@ -1062,6 +1135,10 @@ fn apply(app: &mut MicroMusicApp, ctx: &egui::Context, action: Action) {
         Action::ToggleQueue => app.toggle_queue_panel(),
         Action::ToggleNow => app.show_now = !app.show_now,
         Action::ToggleMini => toggle_mini(app, ctx),
+        Action::EnterJam(code, name) => app.enter_jam(&code, &name),
+        Action::LeaveJam => app.leave_jam(),
+        Action::JamGo(id) => app.jam_send(json!({ "t": "jump", "id": id })),
+        Action::JamDrop(id) => app.jam_send(json!({ "t": "remove", "id": id })),
         Action::SetSleep(s) => {
             app.sleep = s;
             app.notify(if s.is_some() { "Temporizador activado" } else { "Temporizador apagado" }, false);
@@ -1069,7 +1146,7 @@ fn apply(app: &mut MicroMusicApp, ctx: &egui::Context, action: Action) {
     }
 }
 
-fn toggle_mini(app: &mut MicroMusicApp, ctx: &egui::Context) {
+pub(crate) fn toggle_mini(app: &mut MicroMusicApp, ctx: &egui::Context) {
     use egui::ViewportCommand as V;
     app.mini = !app.mini;
     let (min, size, level) = if app.mini {
@@ -1204,7 +1281,8 @@ fn top_bar(app: &MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
         }
         if app.is_slow() {
             ui.add_space(8.0);
-            ui.label(muted("Spotify tarda más de lo normal. Seguimos intentándolo…"));
+            let who = if app.config.fused { "Esto" } else { app.config.service.name() };
+            ui.label(muted(format!("{who} tarda más de lo normal. Seguimos intentándolo…")));
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             // Recordatorio discreto si se dejó para más tarde.
@@ -1308,6 +1386,7 @@ fn progress(app: &mut MicroMusicApp, ui: &mut Ui, left: f32, right: f32, y: f32,
 fn now_titles(app: &MicroMusicApp, ui: &mut Ui, pos: Pos2, w: f32, actions: &mut Actions) -> f32 {
     let n = &app.now;
     let title = if n.title.is_empty() { "Nada sonando" } else { n.title.as_str() };
+    let w = w - marks::width(&n.uri, None);
     let r = text_bold(ui, pos, title, 14.5, th().text, w);
     let title_end = r.right();
     if let Some(a) = nav(&n.album_uri) {
@@ -1330,7 +1409,10 @@ fn now_titles(app: &MicroMusicApp, ui: &mut Ui, pos: Pos2, w: f32, actions: &mut
         }
         x = r.right() + 5.0;
     }
-    title_end.max(x - 5.0)
+    let end = title_end.max(x - 5.0);
+    let mark = marks::width(&n.uri, None);
+    marks::paint(ui.painter(), pos2(end + mark, pos.y + 20.0), &n.uri, None, 1.0);
+    end + mark
 }
 
 /// Suena en otro aparato: dónde, y cómo traerlo aquí. Va en la barra para no empujar la pantalla.
@@ -1406,13 +1488,26 @@ fn player_bar(app: &mut MicroMusicApp, ctx: &egui::Context, actions: &mut Action
             if icon_at(ui, slot(step), icon, 15.0, th().muted, "Silenciar (M)").clicked() {
                 actions.push(Action::Mute);
             }
-            let color = if app.other_device_active() { th().accent } else { th().muted };
-            let r = icon_popup(ui, slot(step), ic::DEVICES, color, "Dispositivos", |ui| device_menu(app, ui, actions));
-            if r.clicked() {
-                actions.push(Action::LoadDevices);
+            // YouTube Music solo suena en este PC.
+            if !app.youtube() {
+                let color = if app.other_device_active() { th().accent } else { th().muted };
+                let r = icon_popup(ui, slot(step), ic::DEVICES, color, "Dispositivos", |ui| device_menu(app, ui, actions));
+                if r.clicked() {
+                    actions.push(Action::LoadDevices);
+                }
             }
             if icon_at(ui, slot(step), ic::QUEUE, 15.0, if app.show_queue { th().accent } else { th().muted }, "Cola (Q)").clicked() {
                 actions.push(Action::ToggleQueue);
+            }
+            if crate::jam::available() {
+                let (color, hint) = if app.jam.is_some() { (th().accent, "Tu Jam") } else { (th().muted, "Empezar un Jam") };
+                if icon_at(ui, slot(step), ic::PEOPLE, 15.0, color, hint).clicked() {
+                    actions.push(if app.jam.as_ref().is_some_and(|j| j.ready()) {
+                        Action::ToggleQueue
+                    } else {
+                        Action::Dialog(Dialog::Jam { name: app.config.nick.clone(), code: String::new(), invited: false })
+                    });
+                }
             }
             let color = if app.config.eq_on && !app.is_exclusive() { th().accent } else { th().muted };
             let close = egui::PopupCloseBehavior::CloseOnClickOutside;
@@ -1505,30 +1600,36 @@ fn queue_panel(app: &MicroMusicApp, ctx: &egui::Context, actions: &mut Actions) 
             let inside = Rect::from_min_size(full.min, vec2(if open { full.width() } else { wide }, full.height()));
             let inside = Rect::from_min_max(inside.min + vec2(12.0, top), inside.max - vec2(8.0, 0.0));
             let ui = &mut ui.new_child(UiBuilder::new().max_rect(inside));
+            let jam = app.jam.as_ref().filter(|j| j.ready());
             ui.horizontal(|ui| {
                 ui.set_min_height(34.0);
-                ui.label(bold("Cola", 18.0));
+                ui.label(bold(if jam.is_some() { "Jam" } else { "Cola" }, 18.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if icon_button(ui, ic::CLOSE, 12.0, th().muted, "Cerrar cola").clicked() {
                         actions.push(Action::ToggleQueue);
                     }
                 });
             });
-            let row = |ui: &mut Ui, name: &str, artists: &str, img: Option<&str>, color: Color32| {
+            if let Some(j) = jam {
+                return jam_panel(j, ui, actions);
+            }
+            let row = |ui: &mut Ui, uri: &str, name: &str, artists: &str, img: Option<&str>, color: Color32| {
                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
                 if resp.hovered() {
                     ui.painter().rect_filled(rect, 6.0, th().hover);
                 }
                 cover(ui, Rect::from_center_size(pos2(rect.left() + 24.0, rect.center().y), Vec2::splat(38.0)), img, 4.0, ic::NOTE);
-                text(ui, pos2(rect.left() + 52.0, rect.top() + 7.0), name, 13.5, color, rect.width() - 58.0);
-                text(ui, pos2(rect.left() + 52.0, rect.top() + 26.0), artists, 12.0, th().muted, rect.width() - 58.0);
+                let w = rect.width() - 58.0 - marks::width(uri, None);
+                text(ui, pos2(rect.left() + 52.0, rect.top() + 7.0), name, 13.5, color, w);
+                text(ui, pos2(rect.left() + 52.0, rect.top() + 26.0), artists, 12.0, th().muted, w);
+                marks::paint(ui.painter(), pos2(rect.right() - 8.0, rect.center().y), uri, None, 1.0);
                 resp.on_hover_cursor(CursorIcon::PointingHand)
             };
             ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 if !app.now.title.is_empty() {
                     ui.label(muted("Sonando"));
-                    row(ui, &app.now.title, &app.now.artists, app.now.cover.as_deref(), th().playing);
+                    row(ui, &app.now.uri, &app.now.title, &app.now.artists, app.now.cover.as_deref(), th().playing);
                     ui.add_space(12.0);
                 }
                 let next = if app.now.context_name.is_empty() { "A continuación".to_owned() } else { format!("A continuación · {}", app.now.context_name) };
@@ -1538,7 +1639,7 @@ fn queue_panel(app: &MicroMusicApp, ctx: &egui::Context, actions: &mut Actions) 
                     ui.label("La cola está vacía. Añade canciones con clic derecho.");
                 }
                 for (i, e) in app.queue.iter().enumerate() {
-                    if row(ui, &e.name, &e.artists, e.cover.as_deref(), th().text).clicked() {
+                    if row(ui, &e.uri, &e.name, &e.artists, e.cover.as_deref(), th().text).clicked() {
                         actions.push(Action::SkipTo(i));
                     }
                 }
@@ -1546,7 +1647,7 @@ fn queue_panel(app: &MicroMusicApp, ctx: &egui::Context, actions: &mut Actions) 
                     ui.add_space(12.0);
                     ui.label(muted("Antes"));
                     for e in app.previous.iter().rev() {
-                        if row(ui, &e.name, &e.artists, e.cover.as_deref(), th().muted).clicked() {
+                        if row(ui, &e.uri, &e.name, &e.artists, e.cover.as_deref(), th().muted).clicked() {
                             actions.push(Action::PlayOne(Track { uri: e.uri.clone(), ..Default::default() }));
                         }
                     }
@@ -1643,15 +1744,22 @@ fn toast(app: &MicroMusicApp, ctx: &egui::Context) {
 }
 
 fn dialog(app: &mut MicroMusicApp, ctx: &egui::Context, actions: &mut Actions) {
-    let picking = app.picking;
+    let (picking, fused) = (app.picking, app.config.fused);
+    let youtube = |uri: &str| owner(uri) == Service::Youtube;
+    let entering = app.jam.as_ref().is_some_and(|j| !j.ready());
+    let leaving = app.jam.is_some() && !entering;
     let Some(d) = &mut app.dialog else { return };
     let modal = egui::Modal::new(egui::Id::new("dialog")).frame(modal_frame(ctx)).show(ctx, |ui| match d {
-        Dialog::Playlist(f) => playlist_form(f, picking, ui, actions),
+        Dialog::Playlist(f) => playlist_form(f, picking, fused, ui, actions),
         Dialog::DeletePlaylist { uri, name } => {
             ui.set_width(400.0);
             modal_title(ui, &format!("¿Eliminar «{name}»?"), actions);
             ui.add_space(4.0);
-            ui.label(muted("Se quitará de tu biblioteca. Spotify permite recuperarla desde su web durante 90 días."));
+            ui.label(muted(if youtube(uri) {
+                "Se borrará de YouTube Music. No se puede recuperar."
+            } else {
+                "Se quitará de tu biblioteca. Spotify permite recuperarla desde su web durante 90 días."
+            }));
             ui.add_space(18.0);
             danger_buttons(ui, "Eliminar", Action::DeletePlaylist(uri.clone()), actions);
         }
@@ -1684,6 +1792,66 @@ fn dialog(app: &mut MicroMusicApp, ctx: &egui::Context, actions: &mut Actions) {
                 }
                 quiet_button(ui, "Cancelar", actions);
             });
+        }
+        Dialog::Jam { name, code, invited } => {
+            ui.set_width(400.0);
+            modal_title(ui, if *invited { "Te invitaron a un Jam" } else { "Jam" }, actions);
+            ui.label(muted("Escucha lo mismo que tus amigos a la vez, cada uno desde su cuenta. Los demás ven tu apodo, tu servicio y las canciones que pones."));
+            if leaving {
+                ui.add_space(8.0);
+                ui.label("Al unirte, saldrás del Jam en el que estás.");
+            }
+            ui.add_space(14.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            let field = |ui: &mut Ui, label: &str, value: &mut String, max: usize| {
+                ui.label(muted(label).size(12.5));
+                let r = ui.add(egui::TextEdit::singleline(value).char_limit(max).font(FontId::proportional(15.0)).desired_width(f32::INFINITY).margin(vec2(12.0, 9.0)));
+                ui.add_space(6.0);
+                r
+            };
+            let first = field(ui, "Tu apodo", name, 24);
+            let second = field(ui, if *invited { "Código" } else { "Código, si te invitaron" }, code, 6);
+            if ui.memory(|m| m.focused().is_none()) && !entering {
+                if name.is_empty() { &first } else { &second }.request_focus();
+            }
+            let enter = (first.lost_focus() || second.lost_focus()) && ui.input(|i| i.key_pressed(Key::Enter));
+            let joining = !code.trim().is_empty();
+            let ok = !name.trim().is_empty() && !entering && (!joining || code.trim().len() == 6);
+            ui.add_space(10.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let label = if joining { "Unirme" } else { "Crear Jam" };
+                let clicked = ui.add_enabled_ui(ok, |ui| primary_button(ui, label).clicked()).inner;
+                if ok && (clicked || enter) {
+                    actions.push(Action::EnterJam(code.clone(), name.clone()));
+                }
+                quiet_button(ui, "Cancelar", actions);
+                if entering {
+                    ui.spinner();
+                }
+            });
+        }
+        Dialog::Choose(d) => {
+            ui.set_width(460.0);
+            modal_title(ui, "¿Cuál es?", actions);
+            ui.label(muted(format!("No está claro cuál es «{}» en {}. Elige la que va a «{}».", d.song, owner(&d.id).name(), d.name)));
+            ui.add_space(12.0);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for t in &d.options {
+                let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &t.name));
+                if resp.hovered() || resp.has_focus() {
+                    ui.painter().rect_filled(r, 6.0, th().hover);
+                }
+                cover(ui, Rect::from_center_size(pos2(r.left() + 26.0, r.center().y), Vec2::splat(40.0)), t.cover(64).as_deref(), 4.0, ic::NOTE);
+                let w = r.width() - 116.0;
+                text(ui, pos2(r.left() + 56.0, r.top() + 7.0), &t.name, 14.5, th().text, w);
+                text(ui, pos2(r.left() + 56.0, r.top() + 28.0), &api::artist_names(&t.artists), 12.5, th().muted, w);
+                ui.painter().text(pos2(r.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, fmt_ms(t.duration_ms), FontId::proportional(13.0), th().muted);
+                if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    actions.push(Action::AddTo { id: d.id.clone(), name: d.name.clone(), uri: t.uri.clone() });
+                    actions.push(Action::CloseDialog);
+                }
+            }
         }
         Dialog::News(list) => news_list(list, ui, actions),
     });
@@ -1738,6 +1906,98 @@ fn modal_frame(ctx: &egui::Context) -> egui::Frame {
     egui::Frame::popup(&ctx.style()).inner_margin(24).corner_radius(14)
 }
 
+const PERSON_H: f32 = 30.0;
+
+/// Alguien del Jam, con el icono de donde escucha a la derecha.
+fn person(ui: &mut Ui, m: &crate::jam::Member, me: bool) {
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), PERSON_H), Sense::hover());
+    let mut x = r.right() - 8.0 - marks::SIZE / 2.0;
+    for s in m.on.iter().rev() {
+        marks::service(ui.painter(), pos2(x, r.center().y), *s, 1.0);
+        x -= marks::SIZE + 5.0;
+    }
+    let role = match (me, m.host) {
+        (true, true) => " (tú, manda)",
+        (true, _) => " (tú)",
+        (_, true) => " (manda)",
+        _ => "",
+    };
+    let name = format!("{}{role}", m.name);
+    text(ui, pos2(r.left(), r.center().y - 9.0), &name, 14.0, th().text, x + marks::SIZE / 2.0 - r.left() - 4.0);
+    let on: Vec<&str> = m.on.iter().map(|s| s.name()).collect();
+    if !on.is_empty() {
+        resp.on_hover_text(format!("{} escucha en {}", m.name, on.join(" y ")));
+    }
+}
+
+/// El Jam, en el sitio de la cola: quién está y qué suena.
+fn jam_panel(j: &Jam, ui: &mut Ui, actions: &mut Actions) {
+    let host = j.is_host();
+    ui.horizontal(|ui| {
+        ui.set_min_height(32.0);
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.label(muted("Código"));
+        ui.label(bold(&j.code, 18.0));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(8.0);
+            if ui.button("Salir").clicked() {
+                actions.push(Action::LeaveJam);
+            }
+        });
+    });
+    ui.add_space(4.0);
+    let invite = egui::Button::new("Copiar enlace de invitación").min_size(vec2(ui.available_width() - 8.0, 32.0));
+    if ui.add(invite).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+        actions.push(Action::Copy(j.link()));
+    }
+    ui.add_space(8.0);
+    if !j.live {
+        ui.label(muted("Sin conexión. Volviendo a entrar…"));
+    }
+    ui.label(muted(format!("Personas ({})", j.members.len())));
+    // Con mucha gente se desplaza, para dejar sitio a la cola.
+    ScrollArea::vertical().id_salt("jam-gente").max_height(PERSON_H * 5.5).auto_shrink([false, true]).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for m in &j.members {
+            person(ui, m, m.id == j.me);
+        }
+    });
+    ui.add_space(10.0);
+    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        if j.songs.is_empty() {
+            ui.label("Pon una canción para empezar.");
+        }
+        for (i, s) in j.songs.iter().enumerate().skip(j.at) {
+            if i == j.at || i == j.at + 1 {
+                ui.add_space(if i == j.at { 0.0 } else { 12.0 });
+                ui.label(muted(if i == j.at { "Sonando" } else { "A continuación" }));
+            }
+            let go = host && i != j.at;
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), if go { Sense::click() } else { Sense::hover() });
+            let over = ui.rect_contains_pointer(rect);
+            if over {
+                ui.painter().rect_filled(rect, 6.0, th().hover);
+            }
+            let missing = j.mine.get(&s.uri) == Some(&Mine::Missing);
+            cover(ui, Rect::from_center_size(pos2(rect.left() + 24.0, rect.center().y), Vec2::splat(38.0)), s.cover.as_deref(), 4.0, ic::NOTE);
+            let removable = over && i != j.at && (host || s.owner == j.me);
+            let w = rect.width() - 58.0 - if removable { 34.0 } else { 0.0 };
+            let color = if missing { th().muted } else if i == j.at { th().playing } else { th().text };
+            text(ui, pos2(rect.left() + 52.0, rect.top() + 7.0), &s.title, 13.5, color, w);
+            let who = if s.owner == j.me { "Tú" } else { &s.by };
+            let detail = if missing { "No está en tu servicio".to_owned() } else { format!("{} · {who}", s.artists) };
+            text(ui, pos2(rect.left() + 52.0, rect.top() + 26.0), &detail, 12.0, th().muted, w);
+            if removable && icon_at(ui, Rect::from_center_size(pos2(rect.right() - 18.0, rect.center().y), Vec2::splat(28.0)), ic::CLOSE, 11.0, th().muted, "Quitar").clicked() {
+                actions.push(Action::JamDrop(s.id));
+            } else if go && resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                actions.push(Action::JamGo(s.id));
+            }
+        }
+        ui.add_space(12.0);
+    });
+}
+
 /// Título con la ✕ de cerrar a la derecha.
 fn modal_title(ui: &mut Ui, title: &str, actions: &mut Actions) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
@@ -1774,18 +2034,31 @@ pub(crate) fn switch_row(ui: &mut Ui, on: &mut bool, title: &str, detail: &str) 
 }
 
 /// Crear o editar una playlist: la portada a la izquierda y los datos a la derecha.
-fn playlist_form(f: &mut PlaylistForm, picking: bool, ui: &mut Ui, actions: &mut Actions) {
+fn playlist_form(f: &mut PlaylistForm, picking: bool, fused: bool, ui: &mut Ui, actions: &mut Actions) {
     const SIDE: f32 = 196.0;
     const MAX_NAME: usize = 100;
     ui.set_width(580.0);
     modal_title(ui, if f.id.is_some() { "Editar playlist" } else { "Nueva playlist" }, actions);
     ui.add_space(12.0);
+    if fused && f.id.is_none() {
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), Layout::left_to_right(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(muted("Crear en"));
+            for s in [Service::Spotify, Service::Youtube] {
+                if marks::choice(ui, s, f.on == s) {
+                    f.on = s;
+                }
+            }
+        });
+        ui.add_space(14.0);
+    }
+    let youtube = f.on == Service::Youtube;
     // También se puede soltar un archivo en la ventana.
     if let Some(p) = ui.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone())) {
         actions.push(Action::PickPicture(Some(p)));
     }
     let mut enter = false;
-    ui.horizontal_top(|ui| {
+    let picture = |ui: &mut Ui, f: &PlaylistForm, actions: &mut Actions| {
         let (r, resp) = ui.allocate_exact_size(Vec2::splat(SIDE), Sense::click());
         match &f.picture {
             Some((_, tex)) => egui::Image::new((tex.id(), r.size())).corner_radius(10).paint_at(ui, r),
@@ -1811,6 +2084,9 @@ fn playlist_form(f: &mut PlaylistForm, picking: bool, ui: &mut Ui, actions: &mut
             actions.push(Action::PickPicture(None));
         }
         ui.add_space(12.0);
+    };
+    ui.horizontal_top(|ui| {
+        picture(ui, f, actions);
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
             ui.label(muted("Nombre").size(12.5));
@@ -1827,7 +2103,11 @@ fn playlist_form(f: &mut PlaylistForm, picking: bool, ui: &mut Ui, actions: &mut
         });
     });
     ui.add_space(16.0);
-    switch_row(ui, &mut f.public, "Visible en tu perfil", "Cualquiera que vea tu perfil de Spotify podrá encontrarla.");
+    if youtube {
+        switch_row(ui, &mut f.public, "Pública", "Cualquiera podrá encontrarla en YouTube.");
+    } else {
+        switch_row(ui, &mut f.public, "Visible en tu perfil", "Cualquiera que vea tu perfil de Spotify podrá encontrarla.");
+    }
     ui.add_space(16.0);
     let ok = !f.name.trim().is_empty();
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2021,7 +2301,7 @@ fn draw_content(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
                 actions.push(Action::Reload);
             }
         }
-        Content::Home { recent, top_tracks, top_artists } => home_view(app, ui, recent, top_tracks, top_artists, actions),
+        Content::Home { .. } => home_view(app, ui, actions),
         Content::Artist { artist, popular, albums } => artist_view(app, ui, artist, popular, albums, actions),
         Content::Tracks(_) => tracks_view(app, ui, actions),
         // Tiene su propia pantalla.
@@ -2035,7 +2315,8 @@ pub(crate) fn tile_grid(ui: &Ui) -> (usize, f32) {
     (cols, (ui.available_width() - 14.0 - 8.0 * (cols as f32 - 1.0)) / cols as f32)
 }
 
-fn home_view(app: &MicroMusicApp, ui: &mut Ui, recent: &[Track], top_tracks: &[Track], top_artists: &[Artist], actions: &mut Actions) {
+fn home_view(app: &MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
+    let Content::Home { recent, top_tracks, top_artists, mixes } = &app.content else { return };
     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         // Accesos rápidos a la biblioteca, que puede llegar después que el resto.
         if !app.library_loaded && app.library_error.is_none() {
@@ -2047,10 +2328,16 @@ fn home_view(app: &MicroMusicApp, ui: &mut Ui, recent: &[Track], top_tracks: &[T
                 for it in chunk {
                     let (rect, resp) = ui.allocate_exact_size(vec2(w, 58.0), Sense::click());
                     let hovered = ui.rect_contains_pointer(rect);
+                    let playable = it.filter != LibFilter::Shows;
                     ui.painter().rect_filled(rect, 6.0, if hovered { th().selected } else { th().field });
+                    // Al pasar por encima deja su sitio al botón.
+                    let mark = if hovered && playable { 0.0 } else { marks::width(&it.uri, None) };
+                    if mark > 0.0 {
+                        marks::paint(ui.painter(), pos2(rect.right() - 12.0, rect.center().y), &it.uri, None, 1.0);
+                    }
                     cover(ui, Rect::from_min_size(rect.min, Vec2::splat(58.0)), it.image.as_deref(), 6.0, crate::nav::lib_icon(it.filter));
                     let playing = it.uri == app.now.context_uri;
-                    text_bold(ui, pos2(rect.left() + 68.0, rect.center().y - 10.0), &it.title, 13.5, if playing { th().playing } else { th().text }, w - 76.0 - if hovered { 40.0 } else { 0.0 });
+                    text_bold(ui, pos2(rect.left() + 68.0, rect.center().y - 10.0), &it.title, 13.5, if playing { th().playing } else { th().text }, w - 76.0 - if hovered { 40.0 } else { mark });
                     if hovered && it.filter != LibFilter::Shows {
                         let r = Rect::from_center_size(pos2(rect.right() - 26.0, rect.center().y), Vec2::splat(34.0));
                         let (icon, tip) = if playing && app.now.playing { (ic::PAUSE, "Pausa") } else { (ic::PLAY, "Reproducir") };
@@ -2080,6 +2367,7 @@ fn home_view(app: &MicroMusicApp, ui: &mut Ui, recent: &[Track], top_tracks: &[T
                             play: Some(Action::PlayOne(t.clone())),
                             open: t.album.as_ref().and_then(|a| nav(&a.uri)),
                             uri: &t.uri,
+                            twin: t.twin.as_deref(),
                         },
                         actions,
                     );
@@ -2087,8 +2375,12 @@ fn home_view(app: &MicroMusicApp, ui: &mut Ui, recent: &[Track], top_tracks: &[T
             });
         }
         if !top_artists.is_empty() {
-            section(ui, "Tus artistas del último mes");
+            section(ui, if app.youtube() { "Artistas que has escuchado hace poco" } else { "Tus artistas del último mes" });
             shelf(ui, "top-artists", |ui| top_artists.iter().take(20).for_each(|a| artist_card(ui, a, actions)));
+        }
+        if !mixes.is_empty() {
+            section(ui, "Playlists para ti");
+            shelf(ui, "mixes", |ui| mixes.iter().take(20).for_each(|p| playlist_card(ui, p, actions)));
         }
         if !top_tracks.is_empty() {
             section(ui, "Tus canciones del último mes");
@@ -2112,6 +2404,7 @@ fn artist_view(app: &MicroMusicApp, ui: &mut Ui, artist: &Artist, popular: &[Tra
                 ui.add_space(36.0);
                 ui.label(bold(&artist.name, 34.0));
                 ui.horizontal(|ui| {
+                    marks::beside(ui, &artist.uri);
                     if primary_button(ui, "Reproducir").clicked() {
                         actions.push(Action::PlayContext(artist.uri.clone(), false));
                     }
@@ -2237,7 +2530,10 @@ fn tracks_header(app: &mut MicroMusicApp, ui: &mut Ui, shown: usize, actions: &m
                 let what = if list.kind == ListKind::Show { "episodios" } else { "canciones" };
                 sub = [sub, format!("{n} {what}")].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
             }
-            ui.label(muted(sub));
+            ui.horizontal(|ui| {
+                marks::beside(ui, list.context_uri.as_deref().unwrap_or(""));
+                ui.label(muted(sub));
+            });
             if !list.description.is_empty() {
                 let short: String = list.description.chars().take(220).collect();
                 ui.label(muted(short).size(13.0)).on_hover_text(&list.description);
@@ -2276,7 +2572,7 @@ fn tracks_header(app: &mut MicroMusicApp, ui: &mut Ui, shown: usize, actions: &m
                     }
                     _ => {}
                 }
-                if app.view == View::Top {
+                if app.view == View::Top && !app.youtube() {
                     for (label, r) in [("Último mes", "short_term"), ("6 meses", "medium_term"), ("Un año", "long_term")] {
                         if chip(ui, label, app.top_range == r).clicked() {
                             actions.push(Action::TopRange(r));
@@ -2340,6 +2636,7 @@ fn library_view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
                         play: (it.filter != LibFilter::Shows).then(|| Action::PlayContext(it.uri.clone(), false)),
                         open: nav(&it.uri),
                         uri: &it.uri,
+                        twin: None,
                     };
                     card(ui, c, actions);
                 }
@@ -2382,10 +2679,11 @@ fn best_card(app: &MicroMusicApp, ui: &mut Ui, b: &api::Best, actions: &mut Acti
     let hovered = ui.rect_contains_pointer(rect);
     ui.painter().rect_filled(rect, 10.0, if hovered { th().selected } else { th().field });
     let img = Rect::from_min_size(rect.min + Vec2::splat(if flat { 16.0 } else { 20.0 }), Vec2::splat(100.0));
-    let round = b.uri.starts_with("spotify:artist:");
+    let round = b.uri.split(':').nth(1) == Some("artist");
     cover(ui, img, b.image.as_deref(), if round { 50.0 } else { 6.0 }, if round { ic::PERSON } else { ic::NOTE });
     let at = if flat { pos2(img.right() + 18.0, img.top() + 20.0) } else { pos2(img.left(), img.bottom() + 16.0) };
     let w = rect.right() - 20.0 - at.x;
+    marks::paint(ui.painter(), pos2(rect.right() - 20.0, rect.top() + 30.0), &b.uri, None, 1.0);
     text_bold(ui, at, &b.title, 26.0, th().text, if flat { w - 64.0 } else { w });
     text(ui, at + vec2(0.0, 38.0), &b.detail, 13.5, th().muted, w - 64.0);
     let open = nav(&b.uri);
@@ -2460,6 +2758,9 @@ fn search_view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
             ("Podcasts", SearchTab::Shows),
             ("Episodios", SearchTab::Episodes),
         ] {
+            if app.youtube() && matches!(t, SearchTab::Shows | SearchTab::Episodes) {
+                continue;
+            }
             if chip(ui, label, app.search_tab == t).clicked() {
                 actions.push(Action::SearchTab(t));
             }
@@ -2538,21 +2839,7 @@ fn search_view(app: &mut MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
             cards(ui, "Álbumes", p.items.iter().flatten().count(), &mut |ui| p.items.iter().flatten().for_each(|a| album_card(ui, a, false, actions)));
         }
         if let Some(p) = &res.playlists {
-            cards(ui, "Playlists", p.items.iter().flatten().count(), &mut |ui| {
-                for p in p.items.iter().flatten() {
-                    let c = Card {
-                        title: &p.name,
-                        subtitle: p.owner.display_name.as_deref().unwrap_or(""),
-                        image: api::pick_image(&p.images, 160),
-                        round: false,
-                        icon: ic::NOTE,
-                        play: Some(Action::PlayContext(p.uri.clone(), false)),
-                        open: nav(&p.uri),
-                        uri: &p.uri,
-                    };
-                    card(ui, c, actions);
-                }
-            });
+            cards(ui, "Playlists", p.items.iter().flatten().count(), &mut |ui| p.items.iter().flatten().for_each(|p| playlist_card(ui, p, actions)));
         }
         if let Some(p) = &res.shows {
             cards(ui, "Podcasts", p.items.iter().flatten().count(), &mut |ui| p.items.iter().flatten().for_each(|s| show_card(ui, s, actions)));
@@ -2587,8 +2874,13 @@ fn welcome_view(app: &MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
         logo(ui, r);
         ui.add_space(14.0);
         ui.label(bold("MicroMusic", 30.0));
-        let ready = !app.config.client_id.trim().is_empty();
-        ui.label(muted(if app.session_expired {
+        let youtube = app.youtube();
+        let ready = youtube || !app.config.client_id.trim().is_empty();
+        ui.label(muted(if youtube && app.session_expired {
+            "Google cerró la sesión. Entra otra vez: tu configuración sigue guardada."
+        } else if youtube {
+            "Entra con tu cuenta de Google para ver tu biblioteca de YouTube Music."
+        } else if app.session_expired {
             "Spotify cierra las sesiones a los 6 meses. Entra otra vez: tu configuración sigue guardada."
         } else if ready {
             "Entra con tu cuenta de Spotify para ver tu biblioteca."
@@ -2598,9 +2890,9 @@ fn welcome_view(app: &MicroMusicApp, ui: &mut Ui, actions: &mut Actions) {
         ui.add_space(14.0);
         if app.login_pending {
             ui.spinner();
-            ui.label(muted("Acepta en el navegador…"));
+            ui.label(muted(if youtube { "Entra en la ventana de Google…" } else { "Acepta en el navegador…" }));
         } else if ready {
-            if primary_button(ui, "Entrar con Spotify").clicked() {
+            if primary_button(ui, if youtube { "Entrar con Google" } else { "Entrar con Spotify" }).clicked() {
                 actions.push(Action::Login);
             }
         } else if primary_button(ui, "Empezar").clicked() {

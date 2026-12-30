@@ -18,7 +18,35 @@ pub struct New {
 }
 
 /// De la más nueva a la más antigua.
-const NEWS: &[(&str, &[New])] = &[("0.6.1", &[]), (
+const NEWS: &[(&str, &[New])] = &[(
+    "0.7.0",
+    &[
+        New {
+            icon: ic::SETTINGS,
+            title: "YouTube Music",
+            what: "Escucha con tu cuenta de YouTube Music. Necesita Premium.",
+            how: "Ajustes, en General: «Conectar» y entra con Google.",
+        },
+        New {
+            icon: ic::LINK,
+            title: "Spotify y YouTube Music, juntos",
+            what: "Tus playlists, las búsquedas y la cola de los dos en un solo sitio. El icono dice de dónde es cada cosa.",
+            how: "Ajustes, en General: conecta los dos y activa «Fusionar servicios».",
+        },
+        New {
+            icon: ic::PEOPLE,
+            title: "Jam",
+            what: "Escucha lo mismo a la vez que tus amigos, cada uno desde su cuenta. Todos añaden canciones.",
+            how: "Pulsa este icono en la barra de abajo y comparte el enlace.",
+        },
+        New {
+            icon: ic::SETTINGS,
+            title: "Crossfade",
+            what: "El final de cada canción se mezcla con el principio de la siguiente, también entre los dos servicios.",
+            how: "Ajustes, en Reproductor: elige los segundos.",
+        },
+    ],
+), ("0.6.1", &[]), (
     "0.6.0",
     &[
         New {

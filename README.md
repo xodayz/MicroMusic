@@ -2,15 +2,16 @@
 
 <img src="assets/logo.svg" width="96" alt="Logo de MicroMusic">
 
-Reproductor de Spotify ligero para escritorio, escrito en **Rust** con **egui**.
+Reproductor ligero de Spotify y YouTube Music para escritorio, escrito en **Rust** con **egui**.
 Sin Electron: un solo `.exe` pequeño.
 
-> Requiere **Spotify Premium** (lo exigen tanto la Web API como el motor de audio).
+> Requiere **Spotify Premium** o **YouTube Music Premium**. Se elige al abrirlo por primera vez; en Ajustes se cambia, o se conectan los dos y se fusionan.
+> Con Spotify lo exigen tanto la Web API como el motor de audio.
 > Lee [docs/INVESTIGACION.md](docs/INVESTIGACION.md) para entender por qué y qué límites hay.
 
 ## Qué hace
 
-Biblioteca, búsqueda, perfil, playlists (crear, editar, ordenar, carpetas), podcasts, cola, dispositivos, ecualizador, temporizador,
+Biblioteca, búsqueda, perfil, playlists (crear, editar, ordenar, carpetas), podcasts, cola, dispositivos, ecualizador, crossfade, temporizador,
 teclas multimedia y minirreproductor. La lista completa, con lo que Spotify no permite, está en
 [docs/COMPARATIVA.md](docs/COMPARATIVA.md).
 
@@ -21,6 +22,9 @@ MicroMusic (Rust + egui)
  ├── Web API de Spotify  → biblioteca, búsqueda, iniciar reproducción
  └── soloist.exe (hijo)  → descarga y reproduce el audio; se controla por WebSocket local
 ```
+
+Con YouTube Music no hay API oficial ni programa aparte: `src/youtube/` habla con las mismas direcciones que su web y
+reproduce el sonido dentro de la app, sin navegador. La ventana de Google solo se abre para entrar.
 
 | Archivo | Qué hace |
 |---|---|
@@ -55,12 +59,16 @@ MicroMusic (Rust + egui)
 | `src/aurora.rs` | La aurora boreal del fondo, que se mueve con el sonido. |
 | `src/audio.rs` | Nivel y ecualizador del sonido de este PC. Todo en memoria: no guarda audio. |
 | `src/wasapi.rs` | Las llamadas al sonido de Windows que usa `audio.rs`. |
+| `src/youtube/` | YouTube Music: sesión, biblioteca, búsqueda y reproducción. |
+| `src/fusion.rs`, `src/partner.rs` | Los dos servicios juntos: mezclar listas, reconocer la misma canción y llevar una cola común. |
+| `src/jam.rs`, `src/link.rs`, `servidor/` | Los Jams: escuchar lo mismo a la vez, e invitar con un enlace. El servidor solo ve apodos, servicio y canciones. |
+| `assets/youtube/` | Piezas de [yt-dlp/ejs](https://github.com/yt-dlp/ejs) (dominio público; incluye astring, MIT, y meriyah, ISC). |
 | `assets/fonts/` | Fuente LT Saeada (licencia libre OFL, incluida en la carpeta). |
 
 ## Instalar (sin saber programar)
 
 1. Abre `MicroMusic-Instalador.exe`. Si Windows avisa de «Windows protegió su PC», pulsa **Más información → Ejecutar de todas formas** (sale porque el instalador no está firmado).
-2. Al terminar se abre MicroMusic con una guía de 6 pasos que explica todo. Hace falta Spotify Premium.
+2. Al terminar se abre MicroMusic y eliges Spotify (una guía de 6 pasos explica todo) o YouTube Music (solo hay que entrar con Google). Hace falta Premium.
 
 Para generar el instalador: `powershell -ExecutionPolicy Bypass -File instalador\crear.ps1` (necesita Rust e [Inno Setup 6](https://jrsoftware.org/isinfo.php)). Queda en `target\instalador`.
 
@@ -103,6 +111,13 @@ A partir de ahí no hay que repetir nada, salvo renovar el acceso con un clic ca
 El reproductor se actualiza solo antes de caducar.
 
 Los emojis son de [Twemoji](https://github.com/jdecked/twemoji) (© Twitter y colaboradores, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)). Cada dibujo se descarga de jsDelivr la primera vez que aparece y se guarda en el PC.
+
+## Limitaciones con YouTube Music
+
+- No es oficial: MicroMusic no es un producto de YouTube ni de Google, y un cambio suyo puede hacer que deje de sonar hasta actualizar la app.
+- Solo suena con cuentas Premium. No se saltan anuncios.
+- Sin podcasts y sin reproducir en otros dispositivos.
+- En lugar de «Lo que más escuchas» está el historial: YouTube Music no da ese dato.
 
 ## Limitaciones conocidas (impuestas por Spotify en 2026)
 

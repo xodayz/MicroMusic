@@ -20,12 +20,12 @@ pub fn init() {
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
 }
 
-fn format() -> WAVEFORMATEX {
+fn format(rate: u32) -> WAVEFORMATEX {
     WAVEFORMATEX {
         wFormatTag: 3, // coma flotante
         nChannels: 2,
-        nSamplesPerSec: RATE,
-        nAvgBytesPerSec: RATE * 8,
+        nSamplesPerSec: rate,
+        nAvgBytesPerSec: rate * 8,
         nBlockAlign: 8,
         wBitsPerSample: 32,
         cbSize: 0,
@@ -127,7 +127,7 @@ impl Capture {
         unsafe {
             let client = loopback(pid)?;
             let flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
-            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200_000, 0, &format(), None)?;
+            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200_000, 0, &format(RATE), None)?;
             let signal = Signal::new()?;
             client.SetEventHandle(signal.0)?;
             let reader = client.GetService()?;
@@ -174,10 +174,15 @@ pub struct Output {
 
 impl Output {
     pub fn new() -> Result<Self> {
+        Self::at(RATE)
+    }
+
+    /// Con otra frecuencia; Windows la convierte a la de la salida.
+    pub fn at(rate: u32) -> Result<Self> {
         unsafe {
             let client: IAudioClient = devices()?.GetDefaultAudioEndpoint(eRender, eMultimedia)?.Activate(CLSCTX_ALL, None)?;
             let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &format(), None)?;
+            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &format(rate), None)?;
             let (writer, size) = (client.GetService()?, client.GetBufferSize()?);
             client.Start()?;
             Ok(Self { client, writer, size })
